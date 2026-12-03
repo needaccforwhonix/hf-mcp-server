@@ -27,10 +27,14 @@ export interface MemoKeyInput {
 	salt: string;
 	/** Authenticated user name, when the request identified one. */
 	userName?: string;
+	/** Resolved authorization capability fingerprint so different token scopes never share memo entries. */
+	capabilityFingerprint?: string;
 	clientName?: string;
 	protocolVersion?: string;
 	/** DISABLE_TOOLS, read per request by the server factory. */
 	disabledTools?: string;
+	/** MCP_EVENTS_ENABLED, read per request by the server factory. */
+	eventsEnabled?: boolean;
 }
 
 /**
@@ -50,10 +54,12 @@ export function definitionTagsMemoKey(input: MemoKeyInput): string | undefined {
 	const parts = {
 		selection,
 		user: hasToken ? input.userName : null,
+		capabilities: input.capabilityFingerprint ?? null,
 		clientName: input.clientName ?? null,
 		userAgent: headers['user-agent'] ?? null,
 		protocolVersion: input.protocolVersion ?? null,
 		disabledTools: input.disabledTools ?? null,
+		eventsEnabled: input.eventsEnabled ?? false,
 		salt: input.salt,
 	};
 	return createHash('sha256').update(JSON.stringify(parts)).digest('base64url');

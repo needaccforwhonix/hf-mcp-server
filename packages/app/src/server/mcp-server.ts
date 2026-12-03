@@ -1,11 +1,10 @@
+import { getPtcBouquet, registerPtcTools } from './ptc/index.js';
 import { McpServer, type CallToolResult } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { Buffer } from 'node:buffer';
 import { performance } from 'node:perf_hooks';
 import {
-	RepoSearchTool,
-	REPO_SEARCH_TOOL_CONFIG,
-	type RepoSearchParams,
+	PTC_INSTRUCTIONS,
 	CreateRepoTool,
 	formatCreateRepoResult,
 	type CreateRepoParams,
@@ -45,7 +44,9 @@ import {
 	type InvokeResult,
 	type ToolResult,
 	VIEW_PARAMETERS,
-	CREATE_REPO_TOOL_ID,
+	HF_FS_WRITE_TOOL_ID,
+	HF_WHOAMI_TOOL_ID,
+	resolveAuthCapabilities,
 	memoizeJsonSchemaConversion,
 } from '@llmindset/hf-mcp';
 
@@ -56,8 +57,19 @@ import { normalizeDynamicSpaceOperation, withDynamicSpaceOutcome } from './utils
 import { logToolQuery, logGradioEvent, type QueryLoggerOptions } from './utils/query-logger.js';
 import type { AppSettings } from '../shared/settings.js';
 import { extractAuthBouquetAndMix } from './utils/auth-utils.js';
-import { ToolSelectionStrategy, type ToolSelectionContext } from './utils/tool-selection-strategy.js';
+import {
+	ToolSelectionMode,
+	ToolSelectionStrategy,
+	type ToolSelectionContext,
+} from './utils/tool-selection-strategy.js';
 import { registerCapabilities } from './utils/capability-utils.js';
+import {
+	EVENTS_LIST_METHOD,
+	EVENTS_POLL_METHOD,
+	jobEventsEnabled,
+	registerJobEvents,
+	supportsEventsProtocol,
+} from './events/job-events.js';
 import { applyResultPostProcessing, type GradioToolCallOptions } from './utils/gradio-tool-caller.js';
 import { registerSkillResources } from './skills/skill-resources.js';
 import { isClientDenied } from '../shared/client-denylist.js';
@@ -73,9 +85,9 @@ import {
 } from './utils/hf-fs-telemetry.js';
 import { recordHfFsLiveMetrics } from './utils/hf-fs-live-metrics.js';
 import { AUTHENTICATION_UNVERIFIED_GUIDANCE, createHfWhoamiOutput, formatHfWhoamiMarkdown } from './utils/hf-whoami.js';
-import { fetchHfWhoami, type HfWhoamiResponse } from './utils/hf-whoami-client.js';
+import { fetchHfWhoami } from './utils/hf-whoami-client.js';
 import { hfWhoamiOutputSchema } from './output-schemas/hf-whoami-output-schema.js';
-import { MCP_SERVER_NAME } from './server-card.js';
+import { MCP_SERVER_ICONS, MCP_SERVER_NAME, MCP_SERVER_TITLE, MCP_SERVER_WEBSITE_URL } from './server-card.js';
 import {
 	definitionTagsCacheHints,
 	definitionTagsEnabled,
@@ -83,23 +95,8 @@ import {
 	installDefinitionTags,
 } from './definition-tags/index.js';
 import { buildServerInstructions } from './server-instructions.js';
-import { getGrantedOAuthScopes } from './utils/oauth-scopes.js';
 
 const MAX_HF_FS_ATTACHMENT_BASE64_BYTES = 4 * Math.ceil(HF_FS_ATTACH_MAX_BYTES / 3);
-const CREATE_REPO_OAUTH_SCOPES = new Set(['contribute-repos', 'write-repos']);
-
-function shouldAutoEnableCreateRepo(
-	enableHfFsWrite: boolean,
-	hfToken: string | undefined,
-	userDetails: HfWhoamiResponse | undefined
-): boolean {
-	if (!enableHfFsWrite || userDetails?.auth.type !== 'oauth') {
-		return false;
-	}
-
-	const grantedScopes = getGrantedOAuthScopes(hfToken);
-	return grantedScopes.scopes?.some((scope) => CREATE_REPO_OAUTH_SCOPES.has(scope)) === true;
-}
 
 function encodeHfFsAttachment(data: Uint8Array, expectedBytes: number): string {
 	if (
@@ -204,6 +201,8 @@ export const createServerFactory = (sharedApiClient: McpApiClient): ServerFactor
 				}
 			: undefined;
 		logger.debug({ skipGradio, requestContext: debugRequestContext }, '=== CREATING NEW MCP SERVER INSTANCE ===');
+		const ptcBouquet = getPtcBouquet(headers);
+		const ptcProfile = ptcBouquet !== undefined;
 		// Extract auth using shared utility
 		const { hfToken } = extractAuthBouquetAndMix(headers, { allowDefaultHfToken: headers === null });
 
@@ -310,39 +309,37 @@ export const createServerFactory = (sharedApiClient: McpApiClient): ServerFactor
 		// Skills-over-MCP is served only on HTTP transports. STDIO creates one
 		// long-lived server and cannot atomically replace its registered resource
 		// namespace when a bucket snapshot refreshes.
-		const skillCatalog = headers === null ? null : await getSkillCatalog();
+		const isEventsRequest =
+			headers?.['mcp-method'] === EVENTS_LIST_METHOD || headers?.['mcp-method'] === EVENTS_POLL_METHOD;
+		const skillCatalog = headers === null || ptcProfile || isEventsRequest ? null : await getSkillCatalog();
 		// Some clients (e.g. cursor-vscode) flood the resource surface; deny them the
 		// Skills resources entirely — not registered and not advertised.
 		const clientDenied = isClientDenied(sessionInfo?.clientInfo?.name, headers?.['user-agent']);
 		const hasSkills = !!skillCatalog?.entries.length && !clientDenied;
+
+		// Resolve capabilities once (reusing transport-resolved capabilities when available).
+		const capabilities = sessionInfo?.capabilities ?? resolveAuthCapabilities(hfToken, userDetails);
 
 		// Select tools before registering them on the new server.
 		const toolSelectionContext: ToolSelectionContext = {
 			headers,
 			userSettings,
 			hfToken,
+			userDetails,
+			capabilities,
 		};
 		const toolSelection = await toolSelectionStrategy.selectTools(toolSelectionContext);
-		if (
-			shouldAutoEnableCreateRepo(toolSelection.behaviorFlags.enableHfFsWrite, hfToken, userDetails) &&
-			!toolSelection.enabledToolIds.includes(CREATE_REPO_TOOL_ID)
-		) {
-			toolSelection.enabledToolIds = [...toolSelection.enabledToolIds, CREATE_REPO_TOOL_ID];
-		}
 
-		const instructions = buildServerInstructions(userInfo);
+		// PTC keeps a single rule-only line: clients index instructions into every tool entry.
+		const instructions = ptcProfile ? PTC_INSTRUCTIONS : buildServerInstructions(userInfo);
 		const definitionTags = sessionInfo?.definitionTags;
 		const server = new McpServer(
 			{
 				name: MCP_SERVER_NAME,
 				version: SERVER_VERSION,
-				title: 'Hugging Face',
-				websiteUrl: 'https://huggingface.co/mcp',
-				icons: [
-					{
-						src: 'https://huggingface.co/favicon.ico',
-					},
-				],
+				title: MCP_SERVER_TITLE,
+				websiteUrl: MCP_SERVER_WEBSITE_URL,
+				icons: MCP_SERVER_ICONS.map((icon) => ({ ...icon })),
 			},
 			{
 				instructions,
@@ -367,6 +364,48 @@ export const createServerFactory = (sharedApiClient: McpApiClient): ServerFactor
 			selectedToolIds.has(toolName) && !disabledTools.has(toolName);
 		const shouldRegisterFixedTool = (toolName: string) => !disabledTools.has(toolName);
 
+		// Experimental SEP-3415 events: poll-only job status, for authenticated modern callers with jobs enabled.
+		const canOfferEvents =
+			jobEventsEnabled() &&
+			!!hfToken &&
+			!clientDenied &&
+			sessionInfo?.protocolEra === 'modern' &&
+			supportsEventsProtocol(sessionInfo.protocolVersion, sessionInfo.protocolEra);
+
+		// The PTC bouquet is a separate toolset: register it and return before any legacy tool.
+		if (ptcBouquet) {
+			const enabledToolIds = registerPtcTools(server, {
+				bouquet: ptcBouquet,
+				hfToken,
+				user: userDetails,
+				capabilities: toolSelection.capabilities,
+				clientInfo: sessionInfo?.clientInfo,
+				disabledTools,
+				logOptions: getLoggingOptions(),
+			});
+			const hasPtcEvents = canOfferEvents && enabledToolIds.some((id) => id.startsWith('hf_job'));
+			if (hasPtcEvents && hfToken) {
+				registerJobEvents(server, { hfToken, username });
+			}
+			registerCapabilities(server, { hasSkills: false, hasEvents: hasPtcEvents });
+			finalizeDefinitionTags();
+			return {
+				server,
+				enabledToolIds,
+				behaviorFlags: toolSelection.behaviorFlags,
+				capabilities: toolSelection.capabilities,
+			};
+		}
+
+		const hasJobsTool =
+			sessionInfo?.discoveryOnly && toolSelection.mode !== ToolSelectionMode.BOUQUET_OVERRIDE
+				? toolSelection.capabilities.canManageJobsAndSandboxes && !disabledTools.has(HF_JOBS_TOOL_CONFIG.name)
+				: shouldRegisterSelectedTool(HF_JOBS_TOOL_CONFIG.name);
+		const hasEvents = canOfferEvents && hasJobsTool;
+		if (hasEvents && hfToken) {
+			registerJobEvents(server, { hfToken, username });
+		}
+
 		const rawNoImageHeader = headers?.['x-mcp-no-image-content'];
 		const noImageContentHeaderEnabled =
 			typeof rawNoImageHeader === 'string' && rawNoImageHeader.trim().toLowerCase() === 'true';
@@ -374,9 +413,9 @@ export const createServerFactory = (sharedApiClient: McpApiClient): ServerFactor
 		const whoDescription =
 			'Inspect the current Hugging Face authentication context, including the account, visible organization memberships, and credential access details. Read-only and never returns credential values.';
 
-		if (shouldRegisterFixedTool('hf_whoami')) {
+		if (shouldRegisterFixedTool(HF_WHOAMI_TOOL_ID)) {
 			server.registerTool(
-				'hf_whoami',
+				HF_WHOAMI_TOOL_ID,
 				{
 					title: 'Hugging Face User Info',
 					description: whoDescription,
@@ -395,41 +434,6 @@ export const createServerFactory = (sharedApiClient: McpApiClient): ServerFactor
 					return {
 						structuredContent: { ...result },
 						content: [{ type: 'text', text: formatHfWhoamiMarkdown(result) }],
-					};
-				}
-			);
-		}
-
-		if (shouldRegisterSelectedTool(REPO_SEARCH_TOOL_CONFIG.name)) {
-			server.registerTool(
-				REPO_SEARCH_TOOL_CONFIG.name,
-				{
-					title: REPO_SEARCH_TOOL_CONFIG.title,
-					description: REPO_SEARCH_TOOL_CONFIG.description,
-					inputSchema: REPO_SEARCH_TOOL_CONFIG.schema,
-					annotations: REPO_SEARCH_TOOL_CONFIG.annotations,
-				},
-				async (params: RepoSearchParams) => {
-					const result = await runWithQueryLogging(
-						logToolQuery,
-						{
-							methodName: REPO_SEARCH_TOOL_CONFIG.name,
-							query: params.query || `sort:${params.sort || 'trendingScore'}`,
-							parameters: params,
-							baseOptions: getLoggingOptions(),
-							successOptions: (formatted) => ({
-								totalResults: formatted.totalResults,
-								resultsShared: formatted.resultsShared,
-								responseCharCount: formatted.formatted.length,
-							}),
-						},
-						async () => {
-							const repoSearch = new RepoSearchTool(hfToken);
-							return repoSearch.searchWithParams(params);
-						}
-					);
-					return {
-						content: [{ type: 'text', text: result.formatted }],
 					};
 				}
 			);
@@ -601,49 +605,47 @@ export const createServerFactory = (sharedApiClient: McpApiClient): ServerFactor
 			);
 		}
 
-		if (hfToken && toolSelection.behaviorFlags.enableHfFsWrite) {
+		if (shouldRegisterSelectedTool(HF_FS_WRITE_TOOL_ID)) {
 			const hfFsWriteToolConfig = HfFsWriteTool.createToolConfig();
-			if (shouldRegisterFixedTool(hfFsWriteToolConfig.name)) {
-				server.registerTool(
-					hfFsWriteToolConfig.name,
-					{
-						title: hfFsWriteToolConfig.title,
-						description: hfFsWriteToolConfig.description,
-						inputSchema: hfFsWriteToolConfig.schema,
-						outputSchema: hfFsWriteToolConfig.outputSchema,
-						annotations: hfFsWriteToolConfig.annotations,
-					},
-					async (request: HfFsWriteRequest) => {
-						const result = await runWithQueryLogging(
-							logToolQuery,
-							{
-								methodName: hfFsWriteToolConfig.name,
-								query: [request.cmd, ...request.args].join(' '),
-								parameters: {
-									cmd: request.cmd,
-									args: request.args,
-									content_type:
-										request.cmd === 'put' ? (request.args.includes('--base64') ? 'base64' : 'text') : undefined,
-								},
-								baseOptions: getLoggingOptions(),
-								successOptions: (writeResult) => ({
-									totalResults: 1,
-									resultsShared: 1,
-									responseCharCount: formatHfFsWriteMarkdown(writeResult).length,
-								}),
+			server.registerTool(
+				hfFsWriteToolConfig.name,
+				{
+					title: hfFsWriteToolConfig.title,
+					description: hfFsWriteToolConfig.description,
+					inputSchema: hfFsWriteToolConfig.schema,
+					outputSchema: hfFsWriteToolConfig.outputSchema,
+					annotations: hfFsWriteToolConfig.annotations,
+				},
+				async (request: HfFsWriteRequest) => {
+					const result = await runWithQueryLogging(
+						logToolQuery,
+						{
+							methodName: hfFsWriteToolConfig.name,
+							query: [request.cmd, ...request.args].join(' '),
+							parameters: {
+								cmd: request.cmd,
+								args: request.args,
+								content_type:
+									request.cmd === 'put' ? (request.args.includes('--base64') ? 'base64' : 'text') : undefined,
 							},
-							async () => {
-								const tool = new HfFsWriteTool(hfToken, undefined);
-								return await tool.run(request);
-							}
-						);
-						return {
-							structuredContent: { ...result },
-							content: [{ type: 'text', text: formatHfFsWriteMarkdown(result) }],
-						};
-					}
-				);
-			}
+							baseOptions: getLoggingOptions(),
+							successOptions: (writeResult) => ({
+								totalResults: 1,
+								resultsShared: 1,
+								responseCharCount: formatHfFsWriteMarkdown(writeResult).length,
+							}),
+						},
+						async () => {
+							const tool = new HfFsWriteTool(hfToken, undefined);
+							return await tool.run(request);
+						}
+					);
+					return {
+						structuredContent: { ...result },
+						content: [{ type: 'text', text: formatHfFsWriteMarkdown(result) }],
+					};
+				}
+			);
 		}
 
 		if (shouldRegisterSelectedTool(HF_JOBS_TOOL_CONFIG.name)) {
@@ -991,6 +993,7 @@ export const createServerFactory = (sharedApiClient: McpApiClient): ServerFactor
 
 		registerCapabilities(server, {
 			hasSkills,
+			hasEvents,
 		});
 
 		finalizeDefinitionTags();
@@ -999,6 +1002,7 @@ export const createServerFactory = (sharedApiClient: McpApiClient): ServerFactor
 			server,
 			enabledToolIds: toolSelection.enabledToolIds,
 			behaviorFlags: toolSelection.behaviorFlags,
+			capabilities: toolSelection.capabilities,
 		};
 	};
 };

@@ -15,6 +15,7 @@ import {
 	Info,
 } from 'lucide-react';
 import { useState } from 'react';
+import { McpUrlOptionsCard } from './McpUrlOptionsCard';
 
 interface ActionButton {
 	type: 'link' | 'download' | 'copy' | 'external';
@@ -973,7 +974,7 @@ export function SettingsCopyPage() {
 										<span className="flex-shrink-0 w-10 h-10 rounded-full bg-primary/10 text-primary flex items-center justify-center text-lg font-bold">
 											2
 										</span>
-										<span className="text-lg font-medium text-foreground">Choose your Apps and Tools</span>
+										<span className="text-lg font-medium text-foreground">Configure MCP Settings</span>
 									</div>
 
 									<div className="relative">
@@ -1111,6 +1112,8 @@ export function SettingsCopyPage() {
 							})}
 						</CardContent>
 					</Card>
+
+					<McpUrlOptionsCard />
 
 					{/* What is MCP Card - moved to bottom */}
 					<Card className="mt-8">

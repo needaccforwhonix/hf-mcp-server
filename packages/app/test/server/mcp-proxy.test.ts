@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { McpServer } from '@modelcontextprotocol/server';
+import { ANONYMOUS_CAPABILITIES } from '@llmindset/hf-mcp';
 import { isProxyToolEnabled, registerProxyToolsFromConfig } from '../../src/server/mcp-proxy.js';
 
 describe('isProxyToolEnabled', () => {
@@ -33,13 +34,15 @@ describe('isProxyToolEnabled', () => {
 			[
 				{
 					proxyId: 'remote',
+					allowAnonymous: true,
 					toolName: 'remote_action',
 					upstreamToolName: 'action',
 					url: 'https://example.com/mcp',
 					inputSchema: { type: 'object', properties: {} },
 				},
 			],
-			undefined
+			undefined,
+			ANONYMOUS_CAPABILITIES
 		);
 
 		const client = new Client({ name: 'test-client', version: '1.0.0' });

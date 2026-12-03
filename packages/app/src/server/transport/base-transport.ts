@@ -3,23 +3,27 @@ import type { DefinitionTagsPolicy } from '../definition-tags/policy.js';
 import type { Express } from 'express';
 import { logger } from '../utils/logger.js';
 import type { TransportMetrics } from '../../shared/transport-metrics.js';
-import { MetricsCounter } from '../../shared/transport-metrics.js';
+import { hashToken, hashUserIdentity, MetricsCounter } from '../../shared/transport-metrics.js';
 import type { AppSettings } from '../../shared/settings.js';
 import type { ToolBehaviorFlags } from '../../shared/behavior-flags.js';
 import type { ProtocolEra } from '../../shared/transport-metrics.js';
 import { extractAuthBouquetAndMix } from '../utils/auth-utils.js';
 import { getMetricsSafeName } from '../utils/gradio-metrics.js';
+import { EVENTS_LIST_METHOD, EVENTS_POLL_METHOD, JOB_STATUS_CHANGED } from '../events/job-events.js';
 import { isGradioTool } from '../utils/gradio-utils.js';
 import { fetchHfWhoami, isHfWhoamiUnauthorizedError, type HfWhoamiResponse } from '../utils/hf-whoami-client.js';
 import { isConfiguredProxyToolName } from '../utils/direct-tool-settings.js';
+import { ANONYMOUS_CAPABILITIES, resolveAuthCapabilities, type AuthCapabilities } from '@llmindset/hf-mcp';
+import type { SessionListResult } from '../sessions/session-registry.js';
 
 /**
- * Result returned by ServerFactory containing the server instance and optional user details
+ * Result returned by ServerFactory containing the server instance and resolved capabilities
  */
 export interface ServerFactoryResult {
 	server: McpServer;
 	enabledToolIds?: string[];
 	behaviorFlags?: ToolBehaviorFlags;
+	capabilities: AuthCapabilities;
 }
 
 export interface ServerRequestContext {
@@ -32,6 +36,10 @@ export interface ServerRequestContext {
 	isAuthenticated?: boolean;
 	clientInfo?: { name: string; version: string };
 	authenticatedUser?: HfWhoamiResponse;
+	/** Pre-resolved authorization capabilities for the current request. */
+	capabilities?: AuthCapabilities;
+	/** True for ineligible server/discover requests using the fallback tool list. */
+	discoveryOnly?: boolean;
 	/** Present when this request is eligible for definition tags and cache hints. */
 	definitionTags?: DefinitionTagsPolicy;
 }
@@ -81,10 +89,10 @@ export abstract class BaseTransport {
 	protected app: Express;
 	protected metrics: MetricsCounter;
 
-	constructor(serverFactory: ServerFactory, app: Express) {
+	constructor(serverFactory: ServerFactory, app: Express, metrics?: MetricsCounter) {
 		this.serverFactory = serverFactory;
 		this.app = app;
-		this.metrics = new MetricsCounter();
+		this.metrics = metrics ?? new MetricsCounter();
 	}
 
 	/**
@@ -101,8 +109,13 @@ export abstract class BaseTransport {
 	 * Get all active sessions with their metadata
 	 * Returns an array of session metadata for connection dashboard
 	 */
-	getSessions(): SessionMetadata[] {
+	getSessions(_limit?: number): SessionMetadata[] {
 		return [];
+	}
+
+	getSessionList(limit?: number): SessionListResult {
+		const sessions = this.getSessions(limit);
+		return { total: sessions.length, sessions };
 	}
 
 	/** Number of tracked sessions, without copying them. */
@@ -153,14 +166,20 @@ export abstract class BaseTransport {
 		version: string,
 		clientInfo?: { name: string; version: string }
 	): string | undefined {
-		return username ? this.metrics.trackAuthenticatedUser(username, era, version, clientInfo) : undefined;
+		if (!username) return undefined;
+		const userHash = hashUserIdentity(username);
+		this.metrics.recordAuthenticatedUserHash(userHash, era, version, clientInfo);
+		return userHash;
 	}
 
 	/**
 	 * Track an error in the transport
 	 */
 	protected trackError(statusCode?: number, error?: Error): void {
-		this.metrics.trackError(statusCode, error);
+		this.metrics.trackError(
+			statusCode,
+			error ? { type: error.constructor?.name || error.name || 'Error', message: error.message } : undefined
+		);
 	}
 
 	/**
@@ -188,7 +207,8 @@ export abstract class BaseTransport {
 	 * Track auth status for a specific client
 	 */
 	protected trackClientAuth(authToken: string | undefined, clientInfo?: { name: string; version: string }): void {
-		this.metrics.trackClientAuth(authToken, clientInfo);
+		if (!clientInfo) return;
+		this.metrics.recordClientTokenHash(clientInfo, authToken ? hashToken(authToken) : undefined);
 	}
 
 	/**
@@ -266,6 +286,13 @@ export abstract class BaseTransport {
 			}
 		}
 
+		// For events/poll, include the event name. Unknown names share one bucket so a
+		// client cannot grow the metrics table with made-up names.
+		if (methodName === EVENTS_POLL_METHOD) {
+			const eventName = body?.params?.name;
+			return `${methodName}:${eventName === JOB_STATUS_CHANGED ? eventName : '[unknown]'}`;
+		}
+
 		// For resource URI methods, extract the resource URI as well.
 		if (
 			(methodName === 'resources/read' ||
@@ -330,8 +357,8 @@ export abstract class BaseTransport {
 
 		const methodName = body?.method || 'unknown';
 
-		// Always skip for initialize requests
-		if (methodName === 'initialize') {
+		// Always skip for initialize and SEP-3415 event requests
+		if (methodName === 'initialize' || methodName === EVENTS_LIST_METHOD || methodName === EVENTS_POLL_METHOD) {
 			return true;
 		}
 
@@ -387,6 +414,7 @@ export abstract class BaseTransport {
 		statusCode?: number;
 		userIdentified: boolean;
 		authenticatedUser?: HfWhoamiResponse;
+		capabilities: AuthCapabilities;
 	}> {
 		const { hfToken } = extractAuthBouquetAndMix(headers);
 
@@ -395,37 +423,46 @@ export abstract class BaseTransport {
 				const authenticatedUser = await fetchHfWhoami(hfToken);
 				// Track authenticated connection
 				this.metrics.trackAuthenticatedConnection();
-				return { shouldContinue: true, userIdentified: true, authenticatedUser };
+				return {
+					shouldContinue: true,
+					userIdentified: true,
+					authenticatedUser,
+					capabilities: resolveAuthCapabilities(hfToken, authenticatedUser),
+				};
 			} catch (error) {
 				if (isHfWhoamiUnauthorizedError(error)) {
 					logger.debug('Invalid HF token - returning 401');
 					// Track unauthorized connection
 					this.metrics.trackUnauthorizedConnection();
-					return { shouldContinue: false, statusCode: 401, userIdentified: false };
+					return { shouldContinue: false, statusCode: 401, userIdentified: false, capabilities: ANONYMOUS_CAPABILITIES };
 				}
 				if (isStrictTokenModeEnabled()) {
 					// Validation is unavailable, not necessarily invalid. Do not log error
 					// details that could contain credentials or count this as unauthorized.
 					logger.debug('HF token validation unavailable in strict token mode - returning 503');
-					return { shouldContinue: false, statusCode: 503, userIdentified: false };
+					return { shouldContinue: false, statusCode: 503, userIdentified: false, capabilities: ANONYMOUS_CAPABILITIES };
 				}
 				// For other errors (network issues, 500s, etc.), continue processing
 				// but don't track as authenticated since we couldn't validate
 				logger.debug({ error }, 'Non-401 error from Hugging Face whoami, continuing without auth tracking');
 				// Don't track any auth metrics for this case - token exists but validation failed for non-auth reasons
-				return { shouldContinue: true, userIdentified: false };
+				return {
+					shouldContinue: true,
+					userIdentified: false,
+					capabilities: resolveAuthCapabilities(hfToken, undefined),
+				};
 			}
 		} else {
 			if (isStrictTokenModeEnabled()) {
 				logger.trace('NO TOKEN, STRICT TOKEN MODE enabled - returning 401');
 				this.metrics.trackUnauthorizedConnection();
-				return { shouldContinue: false, statusCode: 401, userIdentified: false };
+				return { shouldContinue: false, statusCode: 401, userIdentified: false, capabilities: ANONYMOUS_CAPABILITIES };
 			}
 			// Track anonymous connection
 			this.metrics.trackAnonymousConnection();
 			const shouldContinue: boolean = !headers['x-mcp-force-auth'];
 			if (!shouldContinue) logger.trace(`NO TOKEN, FORCE AUTH? ${headers['x-mcp-force-auth']}`);
-			return { shouldContinue, userIdentified: false };
+			return { shouldContinue, userIdentified: false, capabilities: ANONYMOUS_CAPABILITIES };
 		}
 	}
 }

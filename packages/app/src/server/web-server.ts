@@ -1,7 +1,10 @@
+import type { EventsMetricsResponse } from '../shared/events-metrics.js';
 import type { SkillsMetricsResponse } from '../shared/skills-metrics.js';
+import { jobEventsEnabled } from './events/job-events.js';
 import { getSkillCatalogStatus } from './skills/skill-catalog-cache.js';
+import { eventsLiveMetrics, parseEventsMetricsFilters } from './utils/events-live-metrics.js';
 import { skillsLiveMetrics, parseSkillsMetricsFilters } from './utils/skills-live-metrics.js';
-import express, { type Express } from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import type { CorsOptions, CorsRequest, CorsOptionsDelegate } from 'cors';
 import path from 'node:path';
@@ -19,14 +22,25 @@ import {
 } from './definition-tags/index.js';
 import { definitionTagsStatus } from './definition-tags/policy.js';
 import type { BaseTransport } from './transport/base-transport.js';
+import { JsonRpcErrors } from './transport/json-rpc-errors.js';
 import { formatMetricsForAPI } from '../shared/transport-metrics.js';
 import { getHfFsLiveMetrics } from './utils/hf-fs-live-metrics.js';
+import { getPtcMetrics } from './ptc/index.js';
 import { getDynamicSpaceLiveMetrics } from './utils/dynamic-space-live-metrics.js';
 import { runtimeMetrics } from './utils/runtime-metrics.js';
 import { CORS_ALLOWED_ORIGINS, CORS_EXPOSED_HEADERS } from '../shared/constants.js';
 import { apiMetrics } from './utils/api-metrics.js';
 import { gradioMetrics } from './utils/gradio-metrics.js';
 import { formatCacheMetricsForAPI } from './utils/gradio-cache.js';
+import { IpcTimeoutError, clusterWorkerId, isClusterWorker } from './cluster/ipc.js';
+import {
+	remoteDefinitionTagsStats,
+	remoteEventsMetrics,
+	remotePtcMetrics,
+	remoteSessions,
+	remoteSkillsMetrics,
+	remoteTransportMetricsJson,
+} from './cluster/metrics-hub.js';
 import { inboundRequestSecurityMiddleware } from './utils/inbound-request-security.js';
 import { matchesCorsOrigin, normalizeCorsOrigin } from './utils/cors-origin.js';
 import { isServerCardRequestUrl, SERVER_CARD_PATH } from './server-card.js';
@@ -67,12 +81,28 @@ export class WebServer {
 		// Inbound body size limit to prevent abuse
 		this.app.use(express.json({ limit: '1mb' }));
 
+		// Return JSON-RPC -32700 instead of Express's default HTML 400 page for malformed JSON on /mcp
+		this.app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+			const parseErr = err as { type?: string; status?: number; statusCode?: number };
+			const status = parseErr.status ?? parseErr.statusCode;
+			const isMcpPath = req.path === '/mcp' || req.path.startsWith('/mcp/');
+			if (isMcpPath && err instanceof SyntaxError && parseErr.type === 'entity.parse.failed' && status === 400) {
+				res.status(400).json(JsonRpcErrors.parseError(null));
+				return;
+			}
+			next(err);
+		});
+
 		// Basic security headers (complementary to CORS)
+		const workerHeaderValue = isClusterWorker ? String(clusterWorkerId) : 'single';
 		this.app.use((_, res, next) => {
 			res.setHeader('X-Content-Type-Options', 'nosniff');
 			res.setHeader('Referrer-Policy', 'no-referrer');
 			if (process.env.HSTS === 'true') {
 				res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+			}
+			if (process.env.MCP_WORKER_HEADER === 'true') {
+				res.setHeader('X-MCP-Worker', workerHeaderValue);
 			}
 			next();
 		});
@@ -272,6 +302,10 @@ export class WebServer {
 		if (!server) {
 			return;
 		}
+		if (!server.listening) {
+			this.server = null;
+			return;
+		}
 
 		return new Promise((resolve, reject) => {
 			const forceTimer = setTimeout(() => {
@@ -282,7 +316,7 @@ export class WebServer {
 
 			server.close((err) => {
 				clearTimeout(forceTimer);
-				if (err) {
+				if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
 					reject(err);
 				} else {
 					this.server = null;
@@ -352,8 +386,28 @@ export class WebServer {
 			else res.status(404).json({ error: 'Definition tags test mode is not enabled' });
 		};
 
-		this.app.get(base, guard, (_req, res) => respond(res));
+		this.app.get(base, guard, async (_req, res) => {
+			if (!isClusterWorker) {
+				respond(res);
+				return;
+			}
+			try {
+				const stats = await remoteDefinitionTagsStats();
+				res.json(definitionTagsStatus(TAG_MISMATCH, stats));
+			} catch (error) {
+				if (error instanceof IpcTimeoutError) {
+					res.status(503).json({ error: 'Metrics supervisor temporarily unavailable' });
+					return;
+				}
+				logger.error({ error }, 'Error retrieving definition tags stats');
+				res.status(500).json({ error: 'Failed to retrieve definition tags stats' });
+			}
+		});
 		this.app.post(`${base}/salt`, guard, (req, res) => {
+			if (isClusterWorker) {
+				res.status(501).json({ error: 'Definition tags test mutations require single-process mode' });
+				return;
+			}
 			const value = typeof req.query.value === 'string' ? req.query.value : randomUUID().slice(0, 8);
 			try {
 				setDefinitionTagsTestSalt(value);
@@ -365,11 +419,19 @@ export class WebServer {
 			respond(res);
 		});
 		this.app.delete(`${base}/salt`, guard, (_req, res) => {
+			if (isClusterWorker) {
+				res.status(501).json({ error: 'Definition tags test mutations require single-process mode' });
+				return;
+			}
 			setDefinitionTagsTestSalt('');
 			logger.info('Definition tags test salt cleared');
 			respond(res);
 		});
 		this.app.delete(`${base}/stats`, guard, (_req, res) => {
+			if (isClusterWorker) {
+				res.status(501).json({ error: 'Definition tags test mutations require single-process mode' });
+				return;
+			}
 			resetDefinitionTagsStats();
 			respond(res);
 		});
@@ -384,7 +446,32 @@ export class WebServer {
 		});
 
 		// Sessions endpoint
-		this.app.get('/api/sessions', (_req, res) => {
+		this.app.get('/api/sessions', async (req, res) => {
+			const isHttp = this.transportInfo.transport === 'streamableHttpJson';
+			const rawLimit = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : NaN;
+			const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 1_000) : 500;
+
+			if (isHttp) {
+				try {
+					const { total, sessions } = isClusterWorker
+						? await remoteSessions(limit)
+						: this.transport
+							? this.transport.getSessionList(limit)
+							: { total: 0, sessions: [] };
+					res.setHeader('X-Total-Count', String(total));
+					res.setHeader('X-Sessions-Truncated', String(total > sessions.length));
+					res.json(sessions);
+				} catch (error) {
+					if (error instanceof IpcTimeoutError) {
+						res.status(503).json({ error: 'Metrics supervisor temporarily unavailable' });
+						return;
+					}
+					logger.error({ error }, 'Error retrieving cluster sessions');
+					res.status(500).json({ error: 'Failed to retrieve sessions' });
+				}
+				return;
+			}
+
 			if (!this.transport) {
 				res.json([]);
 				return;
@@ -406,7 +493,7 @@ export class WebServer {
 			res.json(sessions);
 		});
 
-		this.app.get('/api/skills-metrics', (req, res) => {
+		this.app.get('/api/skills-metrics', async (req, res) => {
 			res.setHeader('Cache-Control', 'no-store');
 			const filters = parseSkillsMetricsFilters(
 				Object.fromEntries(Object.entries(req.query).filter(([key]) => key !== 'metrics_password'))
@@ -416,22 +503,109 @@ export class WebServer {
 				return;
 			}
 			const supported = this.transportInfo.transport === 'streamableHttpJson';
-			const response: SkillsMetricsResponse = {
-				transport: this.transportInfo.transport,
-				supported,
-				unsupportedReason: supported
-					? null
-					: 'Live Skills metrics are supported only on stateless HTTP, not stdio or other transports.',
-				snapshot: getSkillCatalogStatus(),
-				live: supported ? skillsLiveMetrics.snapshot(filters) : null,
-			};
-			res.json(response);
+			try {
+				const clusterSkills = supported && isClusterWorker ? await remoteSkillsMetrics(filters) : null;
+				const live = supported ? (clusterSkills ? clusterSkills.live : skillsLiveMetrics.snapshot(filters)) : null;
+				const response: SkillsMetricsResponse = {
+					transport: this.transportInfo.transport,
+					supported,
+					unsupportedReason: supported
+						? null
+						: 'Live Skills metrics are supported only on stateless HTTP, not stdio or other transports.',
+					snapshot: clusterSkills ? clusterSkills.snapshot : getSkillCatalogStatus(),
+					live,
+					...(clusterSkills ? { workerSnapshots: clusterSkills.workerSnapshots } : {}),
+				};
+				res.json(response);
+			} catch (error) {
+				if (error instanceof IpcTimeoutError) {
+					res.status(503).json({ error: 'Metrics supervisor temporarily unavailable' });
+					return;
+				}
+				logger.error({ error }, 'Error retrieving Skills metrics');
+				res.status(500).json({ error: 'Failed to retrieve Skills metrics' });
+			}
+		});
+
+		this.app.get('/api/events-metrics', async (req, res) => {
+			res.setHeader('Cache-Control', 'no-store');
+			const filters = parseEventsMetricsFilters(
+				Object.fromEntries(Object.entries(req.query).filter(([key]) => key !== 'metrics_password'))
+			);
+			if (!filters) {
+				res.status(400).json({ error: 'Invalid Events metrics filters' });
+				return;
+			}
+			const supported = this.transportInfo.transport === 'streamableHttpJson';
+			try {
+				const live = supported
+					? isClusterWorker
+						? await remoteEventsMetrics(filters)
+						: eventsLiveMetrics.snapshot(filters)
+					: null;
+				const response: EventsMetricsResponse = {
+					transport: this.transportInfo.transport,
+					enabled: jobEventsEnabled(),
+					supported,
+					unsupportedReason: supported
+						? null
+						: 'Live Events metrics are supported only on stateless HTTP, not stdio or other transports.',
+					live,
+				};
+				res.json(response);
+			} catch (error) {
+				if (error instanceof IpcTimeoutError) {
+					res.status(503).json({ error: 'Metrics supervisor temporarily unavailable' });
+					return;
+				}
+				logger.error({ error }, 'Error retrieving Events metrics');
+				res.status(500).json({ error: 'Failed to retrieve Events metrics' });
+			}
 		});
 
 		// Transport metrics endpoint
-		this.app.get('/api/transport-metrics', (req, res) => {
+		// PTC bouquet usage (process-local or cluster-aggregated): tool calls and clients that used ?bouquet=ptc.
+		this.app.get('/api/ptc-metrics', async (_req, res) => {
+			if (!isClusterWorker) {
+				res.json(getPtcMetrics());
+				return;
+			}
+			try {
+				res.json(await remotePtcMetrics());
+			} catch (error) {
+				if (error instanceof IpcTimeoutError) {
+					res.status(503).json({ error: 'Metrics supervisor temporarily unavailable' });
+					return;
+				}
+				logger.error({ error }, 'Error retrieving PTC metrics');
+				res.status(500).json({ error: 'Failed to retrieve PTC metrics' });
+			}
+		});
+
+		this.app.get('/api/transport-metrics', async (req, res) => {
 			if (!this.transport) {
 				res.status(503).json({ error: 'Transport not initialized' });
+				return;
+			}
+
+			if (isClusterWorker && this.transportInfo.transport === 'streamableHttpJson') {
+				try {
+					const tempLogParam = req.query.templog;
+					const parsedTempLog = typeof tempLogParam === 'string' ? Number.parseInt(tempLogParam, 10) : Number.NaN;
+					const activateTempLog = Number.isFinite(parsedTempLog) && parsedTempLog > 0 ? parsedTempLog : undefined;
+					const json =
+						activateTempLog !== undefined
+							? await remoteTransportMetricsJson(activateTempLog)
+							: await remoteTransportMetricsJson();
+					res.type('application/json').send(json);
+				} catch (error) {
+					if (error instanceof IpcTimeoutError) {
+						res.status(503).json({ error: 'Metrics supervisor temporarily unavailable' });
+						return;
+					}
+					logger.error({ error }, 'Error retrieving cluster transport metrics');
+					res.status(500).json({ error: 'Failed to retrieve transport metrics' });
+				}
 				return;
 			}
 

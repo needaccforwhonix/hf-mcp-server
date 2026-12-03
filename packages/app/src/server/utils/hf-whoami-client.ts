@@ -1,128 +1,74 @@
-import { fetchWithProfile, NETWORK_FETCH_PROFILES } from '@llmindset/hf-mcp/network';
-import { z } from 'zod';
+import { createHash } from 'node:crypto';
+import { fetchWithProfile, type SafeFetchProfile } from '@llmindset/hf-mcp/network';
+import { hfWhoamiResponseSchema, type HfWhoamiResponse } from '@llmindset/hf-mcp';
+import { resolveValidatedHubFetchTarget } from './hub-url-policy.js';
 
-const HF_WHOAMI_URL = 'https://huggingface.co/api/whoami-v2';
+// The /api/whoami-v2 response contract lives in @llmindset/hf-mcp (shared with the PTC hf_whoami tool).
+export { type HfWhoamiResponse, type HfWhoamiAuthentication } from '@llmindset/hf-mcp';
+
+const DEFAULT_HF_WHOAMI_URL = 'https://huggingface.co/api/whoami-v2';
 const DEFAULT_HF_API_TIMEOUT_MS = 12_500;
+export const WHOAMI_CACHE_TTL_MS = 60_000;
+const MAX_WHOAMI_CACHE_ENTRIES = 2_048;
 
-const nonEmptyStringSchema = z.string().min(1);
-const isoDateTimeSchema = z.iso.datetime();
+interface WhoamiCacheEntry {
+	value: HfWhoamiResponse;
+	expiresAtMs: number;
+}
 
-const resourceGroupSchema = z.looseObject({
-	id: nonEmptyStringSchema,
-	name: nonEmptyStringSchema,
-	role: nonEmptyStringSchema,
-});
+const whoamiCache = new Map<string, WhoamiCacheEntry>();
+const inFlightWhoami = new Map<string, Promise<HfWhoamiResponse>>();
 
-const organizationSchema = z.looseObject({
-	id: nonEmptyStringSchema,
-	type: z.literal('org'),
-	name: nonEmptyStringSchema,
-	fullname: nonEmptyStringSchema.optional(),
-	plan: nonEmptyStringSchema.optional(),
-	roleInOrg: nonEmptyStringSchema.optional(),
-	securityRestrictions: z.array(nonEmptyStringSchema).optional(),
-	resourceGroups: z.array(resourceGroupSchema).optional(),
-});
+function whoamiCacheKey(url: string, accessToken: string): string {
+	return createHash('sha256').update(url).update('\0').update(accessToken).digest('base64url');
+}
 
-const fineGrainedEntityTypeSchema = z.enum([
-	'model',
-	'dataset',
-	'space',
-	'bucket',
-	'kernel',
-	'collection',
-	'org',
-	'user',
-	'resource-group',
-	'oauth-app',
-]);
+function getCachedWhoami(key: string, now: number): HfWhoamiResponse | undefined {
+	const entry = whoamiCache.get(key);
+	if (!entry) {
+		return undefined;
+	}
+	if (entry.expiresAtMs <= now) {
+		whoamiCache.delete(key);
+		return undefined;
+	}
+	whoamiCache.delete(key);
+	whoamiCache.set(key, entry);
+	return entry.value;
+}
 
-const fineGrainedPatternSchema = z.looseObject({
-	resourceType: z.literal('inference-endpoint'),
-	wildcardPatterns: z.array(nonEmptyStringSchema).min(1),
-});
+function setCachedWhoami(key: string, value: HfWhoamiResponse, now: number): void {
+	let expiresAtMs = now + WHOAMI_CACHE_TTL_MS;
+	if (typeof value.auth.expiresAt === 'string') {
+		const authExpiresAtMs = Date.parse(value.auth.expiresAt);
+		if (Number.isFinite(authExpiresAtMs)) {
+			if (authExpiresAtMs <= now) {
+				whoamiCache.delete(key);
+				return;
+			}
+			if (authExpiresAtMs < expiresAtMs) {
+				expiresAtMs = authExpiresAtMs;
+			}
+		}
+	}
+	whoamiCache.delete(key);
+	whoamiCache.set(key, { value, expiresAtMs });
+	while (whoamiCache.size > MAX_WHOAMI_CACHE_ENTRIES) {
+		const oldestKey = whoamiCache.keys().next().value;
+		if (oldestKey === undefined) break;
+		whoamiCache.delete(oldestKey);
+	}
+}
 
-const fineGrainedScopeSchema = z.looseObject({
-	entity: z.looseObject({
-		_id: nonEmptyStringSchema,
-		type: fineGrainedEntityTypeSchema,
-		name: nonEmptyStringSchema.optional(),
-	}),
-	permissions: z.array(nonEmptyStringSchema),
-	patterns: z.array(fineGrainedPatternSchema).optional(),
-});
+export function resetHfWhoamiCache(): void {
+	whoamiCache.clear();
+	inFlightWhoami.clear();
+}
 
-const fineGrainedPermissionsSchema = z.looseObject({
-	scoped: z.array(fineGrainedScopeSchema),
-	global: z.array(nonEmptyStringSchema).optional(),
-	canReadGatedRepos: z.boolean().optional(),
-});
-
-const accessTokenSchema = z.looseObject({
-	displayName: z.string(),
-	role: nonEmptyStringSchema,
-	createdAt: isoDateTimeSchema,
-	fineGrained: fineGrainedPermissionsSchema.optional(),
-});
-
-const authenticationSchema = z.looseObject({
-	type: nonEmptyStringSchema,
-	accessToken: accessTokenSchema.optional(),
-	expiresAt: isoDateTimeSchema.optional(),
-	resource: z.looseObject({ sub: nonEmptyStringSchema }).optional(),
-});
-
-const appScopeEntitySchema = z.looseObject({
-	type: z.enum(['model', 'dataset', 'space', 'bucket', 'kernel', 'org']),
-	name: nonEmptyStringSchema,
-});
-
-const appScopeSchema = z.looseObject({
-	role: nonEmptyStringSchema,
-	entities: z.array(z.union([appScopeEntitySchema, nonEmptyStringSchema])),
-});
-
-const userResponseSchema = z.looseObject({
-	id: nonEmptyStringSchema,
-	type: z.literal('user'),
-	name: nonEmptyStringSchema,
-	isPro: z.boolean().optional(),
-	orgs: z.array(organizationSchema),
-	auth: authenticationSchema,
-});
-
-const appResponseSchema = z.looseObject({
-	id: nonEmptyStringSchema,
-	type: z.literal('app'),
-	name: nonEmptyStringSchema,
-	scope: appScopeSchema.optional(),
-	auth: authenticationSchema,
-});
-
-// Retain the legacy organization-principal shape accepted by the previous SDK
-// type. The Hub API currently returns user or app principals from whoami-v2.
-const organizationResponseSchema = z.looseObject({
-	id: nonEmptyStringSchema,
-	type: z.literal('org'),
-	name: nonEmptyStringSchema,
-	auth: authenticationSchema,
-});
-
-/**
- * Runtime contract owned by this server for the Hub API's /api/whoami-v2.
- *
- * Upstream objects are deliberately loose so additive API fields neither break
- * authentication nor become public output accidentally. The hf_whoami mapper
- * separately allowlists every field exposed through MCP.
- */
-const hfWhoamiResponseSchema = z.discriminatedUnion('type', [
-	userResponseSchema,
-	appResponseSchema,
-	organizationResponseSchema,
-]);
-
-export type HfWhoamiResponse = z.infer<typeof hfWhoamiResponseSchema>;
-export type HfWhoamiAuthentication = z.infer<typeof authenticationSchema>;
+function resolveHfWhoamiTarget(): { url: string; profile: SafeFetchProfile } {
+	const configured = process.env.HF_WHOAMI_URL?.trim();
+	return resolveValidatedHubFetchTarget(configured || DEFAULT_HF_WHOAMI_URL, 'HF_WHOAMI_URL');
+}
 
 export class HfWhoamiRequestError extends Error {
 	readonly kind: 'http' | 'invalid_response';
@@ -154,12 +100,12 @@ export function isHfWhoamiUnauthorizedError(error: unknown): boolean {
 	return error instanceof HfWhoamiRequestError && error.statusCode === 401;
 }
 
-/**
- * Calls the Hub API directly instead of relying on the narrower, stale
- * @huggingface/hub whoAmI response declarations.
- */
-export async function fetchHfWhoami(accessToken: string): Promise<HfWhoamiResponse> {
-	const { response } = await fetchWithProfile(HF_WHOAMI_URL, NETWORK_FETCH_PROFILES.hfHub(), {
+async function fetchHfWhoamiUncached(
+	url: string,
+	profile: SafeFetchProfile,
+	accessToken: string
+): Promise<HfWhoamiResponse> {
+	const { response } = await fetchWithProfile(url, profile, {
 		timeoutMs: hfApiTimeoutMs(),
 		requestInit: {
 			method: 'GET',
@@ -187,4 +133,36 @@ export async function fetchHfWhoami(accessToken: string): Promise<HfWhoamiRespon
 		throw new HfWhoamiRequestError('invalid_response');
 	}
 	return parsed.data;
+}
+
+/**
+ * Calls the Hub API directly instead of relying on the narrower, stale
+ * @huggingface/hub whoAmI response declarations.
+ */
+export async function fetchHfWhoami(accessToken: string): Promise<HfWhoamiResponse> {
+	const { url, profile } = resolveHfWhoamiTarget();
+	const key = whoamiCacheKey(url, accessToken);
+	const cached = getCachedWhoami(key, Date.now());
+	if (cached) {
+		return cached;
+	}
+
+	const existing = inFlightWhoami.get(key);
+	if (existing) {
+		return existing;
+	}
+
+	const request = fetchHfWhoamiUncached(url, profile, accessToken)
+		.then((result) => {
+			setCachedWhoami(key, result, Date.now());
+			return result;
+		})
+		.finally(() => {
+			if (inFlightWhoami.get(key) === request) {
+				inFlightWhoami.delete(key);
+			}
+		});
+
+	inFlightWhoami.set(key, request);
+	return request;
 }

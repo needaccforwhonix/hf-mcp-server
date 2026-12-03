@@ -61,11 +61,19 @@ describe('MCP Server Card', () => {
 		expect(response.headers.get('cache-control')).toBe('public, max-age=3600');
 		expect(response.headers.get('etag')).toMatch(/^"[A-Za-z0-9_-]+"$/u);
 		const card = (await response.json()) as {
+			name?: unknown;
+			title?: unknown;
+			websiteUrl?: unknown;
+			icons?: Array<{ src?: unknown }>;
 			version?: unknown;
 			remotes?: Array<{ type?: unknown; url?: unknown; headers?: unknown }>;
 			tools?: unknown;
 			packages?: unknown;
 		};
+		expect(card.name).toBe('co.huggingface/mcp');
+		expect(card.title).toBe('Hugging Face');
+		expect(card.websiteUrl).toBe('https://huggingface.co/mcp');
+		expect(card.icons).toEqual([{ src: 'https://huggingface.co/favicon.ico' }]);
 		expect(card.version).toBe(SERVER_VERSION);
 		expect(card.remotes).toEqual([{ type: 'streamable-http', url: `${baseUrl}/mcp` }]);
 		expect(card).not.toHaveProperty('tools');
@@ -106,6 +114,30 @@ describe('MCP Server Card', () => {
 
 	it('uses the public Hugging Face endpoint when no local request origin is available', () => {
 		expect(buildServerCard().remotes?.[0]?.url).toBe('https://huggingface.co/mcp');
+	});
+
+	it('reflects whitelisted login and bouquet query parameters into remotes[0].url', async () => {
+		const defaultRes = await fetch(`${baseUrl}${SERVER_CARD_PATH}`);
+		const ptcRes = await fetch(`${baseUrl}${SERVER_CARD_PATH}?login&bouquet=ptc`);
+		const ptcCard = (await ptcRes.json()) as {
+			description?: unknown;
+			remotes?: Array<{ url?: unknown }>;
+		};
+
+		expect(ptcRes.status).toBe(200);
+		expect(ptcCard.remotes?.[0]?.url).toBe(`${baseUrl}/mcp?login&bouquet=ptc`);
+		expect(ptcCard.description).toContain('Programmatic Tool Calling');
+		expect(ptcRes.headers.get('etag')).not.toBe(defaultRes.headers.get('etag'));
+
+		const docsRes = await fetch(`${baseUrl}${SERVER_CARD_PATH}?bouquet=docs`);
+		const docsCard = (await docsRes.json()) as { remotes?: Array<{ url?: unknown }> };
+		expect(docsRes.status).toBe(200);
+		expect(docsCard.remotes?.[0]?.url).toBe(`${baseUrl}/mcp?bouquet=docs`);
+
+		const untrustedRes = await fetch(`${baseUrl}${SERVER_CARD_PATH}?bouquet=unknown&evil=1`);
+		const untrustedCard = (await untrustedRes.json()) as { remotes?: Array<{ url?: unknown }> };
+		expect(untrustedRes.status).toBe(200);
+		expect(untrustedCard.remotes?.[0]?.url).toBe(`${baseUrl}/mcp`);
 	});
 
 	it('advertises an explicitly allowed self-hosted origin', async () => {

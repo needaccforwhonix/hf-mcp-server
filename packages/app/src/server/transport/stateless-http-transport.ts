@@ -1,3 +1,6 @@
+import { authCapabilitiesFingerprint, type AuthCapabilities } from '@llmindset/hf-mcp';
+import { isPtcProfile, validatePtcMix } from '../ptc/profile.js';
+import { eventsLiveMetrics } from '../utils/events-live-metrics.js';
 import { skillsLiveMetrics, isSkillDocumentUri } from '../utils/skills-live-metrics.js';
 import {
 	BaseTransport,
@@ -27,6 +30,17 @@ import { buildOAuthResourceHeader } from '../utils/oauth-resource.js';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { logSystemEvent } from '../utils/query-logger.js';
+import type { MetricsCounter } from '../../shared/transport-metrics.js';
+import { IpcTimeoutError, clusterWorkerId, isClusterWorker } from '../cluster/ipc.js';
+import { forwardModernClientEnter, forwardModernClientExit, remoteClaimTempLogSlot } from '../cluster/metrics-hub.js';
+import {
+	LocalSessionStore,
+	sanitizeClientCapabilities,
+	SessionRegistry,
+	type SessionListResult,
+	type SessionRecord,
+	type SessionStore,
+} from '../sessions/session-registry.js';
 import { disabledToolCallName, disabledToolMessage } from '../utils/disabled-tools.js';
 import { isClientDenied } from '../../shared/client-denylist.js';
 import { getSkillCatalog } from '../skills/skill-catalog-cache.js';
@@ -36,6 +50,17 @@ import {
 	ResourcesDirectoryReadParamsSchema,
 } from '../skills/skill-directory-schema.js';
 import { SKILLS_GET_METHOD, SKILLS_LIST_METHOD } from '../skills/skill-method-schema.js';
+import {
+	EVENTS_EXTENSION,
+	EVENTS_LIST_METHOD,
+	EVENTS_POLL_METHOD,
+	HEADER_MISMATCH,
+	JOB_STATUS_CHANGED,
+	eventsNameHeaderMismatch,
+	jobEventsEnabled,
+	supportsEventsProtocol,
+} from '../events/job-events.js';
+import { extractAuthBouquetAndMix } from '../utils/auth-utils.js';
 import { getProxyToolsConfig } from '../utils/proxy-tools-config.js';
 import { BOUQUET_FALLBACK } from '../../shared/settings.js';
 import {
@@ -59,6 +84,8 @@ import {
 	type SkillEventName,
 	type SkillEventLoggerOptions,
 } from '../utils/skill-event-logger.js';
+import { logMcpEvent, type McpEventLogger, type McpEventLoggerOptions } from '../utils/mcp-event-logger.js';
+import type { EventMetricMethod, EventMetricOutcome } from '../../shared/events-metrics.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -71,7 +98,16 @@ const RESOURCE_METHODS = new Set([
 	RESOURCES_DIRECTORY_READ_METHOD,
 ]);
 const SKILL_METHODS = new Set([SKILLS_LIST_METHOD, SKILLS_GET_METHOD]);
-const FULL_SERVER_METHODS = new Set(['tools/list', 'tools/call', 'initialize', ...RESOURCE_METHODS, ...SKILL_METHODS]);
+// Experimental SEP-3415 methods. The full server registers them only when events are enabled.
+const EVENT_METHODS = new Set([EVENTS_LIST_METHOD, EVENTS_POLL_METHOD]);
+const FULL_SERVER_METHODS = new Set([
+	'tools/list',
+	'tools/call',
+	'initialize',
+	...RESOURCE_METHODS,
+	...SKILL_METHODS,
+	...EVENT_METHODS,
+]);
 // Resource-subscription methods we never support (skills are static — nothing to
 // notify `resources/updated` about). Rejected cheaply before any server is built.
 const UNSUPPORTED_SUBSCRIBE_METHODS = new Set(['resources/subscribe', 'resources/unsubscribe']);
@@ -89,6 +125,7 @@ interface JsonRpcRequestBody {
 		protocolVersion?: unknown;
 		name?: string;
 		arguments?: unknown;
+		maxAgeMs?: unknown;
 		notifications?: unknown;
 		_meta?: Record<string, unknown>;
 	};
@@ -141,6 +178,74 @@ export function classifySkillRequest(requestBody: unknown): ClassifiedSkillReque
 	return null;
 }
 
+export interface ClassifiedMcpEventRequest {
+	methodName: EventMetricMethod;
+	eventName?: string;
+	cursorSupplied: boolean;
+	maxAgeMsSupplied: boolean;
+}
+
+export function classifyMcpEventRequest(requestBody: unknown): ClassifiedMcpEventRequest | null {
+	if (typeof requestBody !== 'object' || requestBody === null || Array.isArray(requestBody)) {
+		return null;
+	}
+	if (isJSONRPCNotification(requestBody)) {
+		return null;
+	}
+	const body = requestBody as JsonRpcRequestBody;
+	const cursorSupplied = body.params?.cursor !== undefined && body.params?.cursor !== null;
+	const maxAgeMsSupplied = body.params?.maxAgeMs !== undefined;
+
+	if (body.method === EVENTS_LIST_METHOD) {
+		return { methodName: 'events/list', cursorSupplied, maxAgeMsSupplied: false };
+	}
+	if (body.method === EVENTS_POLL_METHOD) {
+		const rawName = body.params?.name;
+		const eventName =
+			typeof rawName === 'string' && rawName.length > 0
+				? rawName === JOB_STATUS_CHANGED
+					? JOB_STATUS_CHANGED
+					: '[unknown]'
+				: undefined;
+		return {
+			methodName: 'events/poll',
+			...(eventName ? { eventName } : {}),
+			cursorSupplied,
+			maxAgeMsSupplied,
+		};
+	}
+	return null;
+}
+
+export function classifyMcpEventOutcome(options: {
+	methodName: EventMetricMethod;
+	httpStatus: number;
+	response?: CapturedResponseSummary;
+	overrideOutcome?: EventMetricOutcome;
+}): EventMetricOutcome {
+	if (options.overrideOutcome) return options.overrideOutcome;
+	const { methodName, httpStatus, response } = options;
+	if (httpStatus < 400 && httpStatus !== 202 && response?.isError === false && response.eventsCount !== undefined) {
+		if (methodName === 'events/list') return 'ok';
+		if (response.eventsTruncated === true) return 'truncated';
+		return response.eventsCount > 0 ? 'delivered' : 'empty';
+	}
+	switch (response?.jsonRpcErrorCode) {
+		case HEADER_MISMATCH:
+			return 'header_mismatch';
+		case -32023:
+			return 'not_found';
+		case -32024:
+			return 'forbidden';
+		case -32602:
+			return 'invalid_params';
+		case -32601:
+			return 'method_not_found';
+		default:
+			return 'error';
+	}
+}
+
 interface ModernRequestData {
 	responseCapture: MetricsResponseCapture;
 	headers: Record<string, string>;
@@ -149,6 +254,7 @@ interface ModernRequestData {
 	requestId: string;
 	isAuthenticated: boolean;
 	authenticatedUser?: ServerRequestContext['authenticatedUser'];
+	capabilities: AuthCapabilities;
 	useFullServer: boolean;
 	skipGradio: boolean;
 	/** Ineligible discovery keeps the cheap fallback selection (no tags advertised). */
@@ -219,7 +325,41 @@ export interface CapturedResponseSummary {
 	isError: boolean | undefined;
 	jsonRpcErrorCode?: number;
 	responseItemCount?: number;
+	eventsCount?: number;
+	eventsTruncated?: boolean;
+	advertisesEvents?: boolean;
 	truncated?: boolean;
+}
+
+function extractEventResponseFields(result: unknown): {
+	eventsCount?: number;
+	eventsTruncated?: boolean;
+	advertisesEvents?: boolean;
+} {
+	if (typeof result !== 'object' || result === null || Array.isArray(result)) {
+		return {};
+	}
+	const record = result as Record<string, unknown>;
+	const fields: { eventsCount?: number; eventsTruncated?: boolean; advertisesEvents?: boolean } = {};
+	if (Array.isArray(record.events)) {
+		fields.eventsCount = record.events.length;
+	}
+	if (typeof record.truncated === 'boolean') {
+		fields.eventsTruncated = record.truncated;
+	}
+	const capabilities = record.capabilities;
+	if (typeof capabilities === 'object' && capabilities !== null && !Array.isArray(capabilities)) {
+		const extensions = (capabilities as Record<string, unknown>).extensions;
+		if (
+			typeof extensions === 'object' &&
+			extensions !== null &&
+			!Array.isArray(extensions) &&
+			Object.hasOwn(extensions, EVENTS_EXTENSION)
+		) {
+			fields.advertisesEvents = true;
+		}
+	}
+	return fields;
 }
 
 function getResponseItemCount(result: unknown): number | undefined {
@@ -255,6 +395,9 @@ function inspectResponseBody(body: string): CapturedResponseSummary {
 	let isError = false;
 	let jsonRpcErrorCode: number | undefined;
 	let responseItemCount: number | undefined;
+	let eventsCount: number | undefined;
+	let eventsTruncated: boolean | undefined;
+	let advertisesEvents: boolean | undefined;
 
 	for (const payload of payloads) {
 		try {
@@ -278,6 +421,10 @@ function inspectResponseBody(body: string): CapturedResponseSummary {
 					isError = true;
 				}
 				responseItemCount ??= getResponseItemCount(response.result);
+				const eventFields = extractEventResponseFields(response.result);
+				eventsCount ??= eventFields.eventsCount;
+				eventsTruncated ??= eventFields.eventsTruncated;
+				if (eventFields.advertisesEvents) advertisesEvents = true;
 			}
 		} catch {
 			// Ignore SSE control events and malformed response fragments.
@@ -287,6 +434,9 @@ function inspectResponseBody(body: string): CapturedResponseSummary {
 		isError,
 		...(jsonRpcErrorCode !== undefined ? { jsonRpcErrorCode } : {}),
 		...(responseItemCount !== undefined ? { responseItemCount } : {}),
+		...(eventsCount !== undefined ? { eventsCount } : {}),
+		...(eventsTruncated !== undefined ? { eventsTruncated } : {}),
+		...(advertisesEvents ? { advertisesEvents } : {}),
 	};
 }
 
@@ -343,6 +493,10 @@ export class MetricsResponseCapture {
 		summary.isError ||= response.error !== undefined || result?.isError === true;
 		if (typeof response.error?.code === 'number') summary.jsonRpcErrorCode ??= response.error.code;
 		summary.responseItemCount ??= getResponseItemCount(response.result);
+		const eventFields = extractEventResponseFields(response.result);
+		summary.eventsCount ??= eventFields.eventsCount;
+		summary.eventsTruncated ??= eventFields.eventsTruncated;
+		if (eventFields.advertisesEvents) summary.advertisesEvents = true;
 	}
 
 	add(chunk: unknown): void {
@@ -395,9 +549,15 @@ export class MetricsResponseCapture {
  * In analytics mode (ANALYTICS_MODE=true), maintains session tracking for analytics purposes
  * without affecting the stateless nature of request processing
  */
+export interface StatelessHttpTransportOptions {
+	metrics?: MetricsCounter;
+	sessionStore?: SessionStore;
+	mcpEventLogger?: McpEventLogger;
+}
+
 export class StatelessHttpTransport extends BaseTransport {
 	private readonly analyticsMode: boolean;
-	private analyticsSessions: Map<string, SessionMetadata> = new Map();
+	private readonly sessionStore: SessionStore;
 	private readonly tempLogMax: number;
 	private tempLogCounter: number = 0;
 	private tempLogOriginalCount: number = 0;
@@ -405,6 +565,7 @@ export class StatelessHttpTransport extends BaseTransport {
 	private modernHandler?: McpHttpHandler;
 	private modernNodeHandler?: ReturnType<typeof toNodeHandler>;
 	private readonly skillEventLogger: SkillEventLogger;
+	private readonly mcpEventLogger: McpEventLogger;
 
 	private trackSubscriptionAttempt(
 		method: SubscriptionMethod,
@@ -423,11 +584,25 @@ export class StatelessHttpTransport extends BaseTransport {
 		});
 	}
 
-	constructor(serverFactory: ServerFactory, app: Express, skillEventLogger: SkillEventLogger = logSkillEvent) {
-		super(serverFactory, app);
+	constructor(
+		serverFactory: ServerFactory,
+		app: Express,
+		skillEventLogger: SkillEventLogger = logSkillEvent,
+		options: StatelessHttpTransportOptions = {}
+	) {
+		super(serverFactory, app, options.metrics);
 		this.skillEventLogger = skillEventLogger;
+		this.mcpEventLogger = options.mcpEventLogger ?? logMcpEvent;
 		this.analyticsMode = process.env.ANALYTICS_MODE === 'true';
 		this.tempLogMax = parseInt(process.env.TEMPLOG_MAX || '0', 10);
+		this.sessionStore =
+			options.sessionStore ??
+			new LocalSessionStore(
+				new SessionRegistry({
+					metrics: this.metrics,
+					idleTtlMs: this.analyticsMode ? undefined : 0,
+				})
+			);
 
 		if (this.analyticsMode) {
 			logger.info('Analytics mode enabled for stateless HTTP transport.');
@@ -479,19 +654,86 @@ export class StatelessHttpTransport extends BaseTransport {
 		}
 	}
 
+	private recordMcpEvent(
+		requestBody: JsonRpcRequestBody | undefined,
+		startTime: number,
+		httpStatus: number,
+		context: SkillEventContext,
+		response?: CapturedResponseSummary,
+		overrideOutcome?: EventMetricOutcome,
+		overrideErrorCode?: number
+	): void {
+		const classified = classifyMcpEventRequest(requestBody);
+		if (!classified) return;
+
+		const outcome = classifyMcpEventOutcome({
+			methodName: classified.methodName,
+			httpStatus,
+			response,
+			overrideOutcome,
+		});
+		const success = outcome === 'ok' || outcome === 'delivered' || outcome === 'empty' || outcome === 'truncated';
+		const deliveredEventCount =
+			classified.methodName === 'events/poll' && success ? (response?.eventsCount ?? 0) : undefined;
+		const truncated = classified.methodName === 'events/poll' && success ? response?.eventsTruncated : undefined;
+		const errorCode = overrideErrorCode ?? response?.jsonRpcErrorCode;
+
+		eventsLiveMetrics.record({
+			method: classified.methodName,
+			eventName: classified.eventName,
+			success,
+			outcome,
+			deliveredEventCount,
+			clientName: context.clientInfo?.name,
+			clientVersion: context.clientInfo?.version,
+		});
+
+		const options: McpEventLoggerOptions = {
+			clientSessionId: context.clientSessionId,
+			requestId: context.requestId,
+			protocolEra: context.protocolEra,
+			protocolVersion: context.protocolVersion,
+			userHash: context.userHash,
+			isAuthenticated: context.isAuthenticated,
+			clientName: context.clientInfo?.name,
+			clientVersion: context.clientInfo?.version,
+			eventName: classified.eventName,
+			durationMs: Date.now() - startTime,
+			success,
+			outcome,
+			errorCode,
+			cursorSupplied: classified.cursorSupplied,
+			maxAgeMsSupplied: classified.maxAgeMsSupplied,
+			deliveredEventCount,
+			truncated,
+		};
+
+		try {
+			this.mcpEventLogger(classified.methodName, options);
+		} catch (error) {
+			logger.warn({ error, methodName: classified.methodName }, 'Failed to record MCP event protocol request');
+		}
+	}
+
 	/**
 	 * Determines if a request should be handled by the full server
 	 * or can be handled by the stub responder
 	 */
-	private shouldHandle(requestBody: unknown, clientName?: string, userAgent?: string): boolean {
+	private shouldHandle(requestBody: unknown, clientName?: string, userAgent?: string, eventsEligible = false): boolean {
 		const body = requestBody as { method?: string } | undefined;
 		const method = body?.method;
 
 		if (method && FULL_SERVER_METHODS.has(method)) {
+			if (EVENT_METHODS.has(method) && !eventsEligible) {
+				return false;
+			}
 			// Denied clients (e.g. cursor-vscode flooding the resource surface) get no
 			// resources: route their resource list/read to the stub responder so the
 			// full Skills server is never built for them.
-			if ((RESOURCE_METHODS.has(method) || SKILL_METHODS.has(method)) && isClientDenied(clientName, userAgent)) {
+			if (
+				(RESOURCE_METHODS.has(method) || SKILL_METHODS.has(method) || EVENT_METHODS.has(method)) &&
+				isClientDenied(clientName, userAgent)
+			) {
 				return false;
 			}
 			return true;
@@ -529,6 +771,7 @@ export class StatelessHttpTransport extends BaseTransport {
 		eventContext: SkillEventContext
 	): Promise<boolean> {
 		const method = requestBody?.method;
+		if (isPtcProfile(req.headers as Record<string, string>)) return false;
 		if (!method || !RESOURCE_METHODS.has(method)) return false;
 
 		// This shortcut runs before the SDK transport. Only bypass it for requests
@@ -652,7 +895,7 @@ export class StatelessHttpTransport extends BaseTransport {
 	private extractModernClientCapabilities(requestBody: JsonRpcRequestBody | undefined): Record<string, unknown> {
 		const capabilities = requestBody?.params?._meta?.['io.modelcontextprotocol/clientCapabilities'];
 		return typeof capabilities === 'object' && capabilities !== null && !Array.isArray(capabilities)
-			? (capabilities as Record<string, unknown>)
+			? (sanitizeClientCapabilities(capabilities as Record<string, unknown>) ?? {})
 			: {};
 	}
 
@@ -698,6 +941,8 @@ export class StatelessHttpTransport extends BaseTransport {
 						isAuthenticated: requestData.isAuthenticated,
 						clientInfo: requestData.clientInfo,
 						authenticatedUser: requestData.authenticatedUser,
+						capabilities: requestData.capabilities,
+						discoveryOnly: requestData.discoveryOnly,
 						protocolEra: 'modern',
 						protocolVersion: requestData.protocolVersion,
 						clientCapabilities: requestData.clientCapabilities,
@@ -748,6 +993,9 @@ export class StatelessHttpTransport extends BaseTransport {
 
 	override initialize(): Promise<void> {
 		this.setupModernHandler();
+		if (this.analyticsMode) {
+			this.sessionStore.startSweep();
+		}
 
 		this.app.get(SERVER_CARD_PATH, handleServerCardRequest);
 
@@ -813,17 +1061,25 @@ export class StatelessHttpTransport extends BaseTransport {
 	private resolveDefinitionTags(
 		headers: Record<string, string>,
 		requestBody: unknown,
-		context: { userName?: string; clientName?: string; protocolVersion?: string }
+		context: {
+			userName?: string;
+			capabilities: AuthCapabilities;
+			clientName?: string;
+			protocolVersion?: string;
+		}
 	): { policy?: DefinitionTagsPolicy; checkedCall: boolean; stale?: StaleTags } {
 		const base = definitionTagsPolicy(headers);
 		if (!base) return { checkedCall: false };
+		const capabilityFingerprint = authCapabilitiesFingerprint(context.capabilities);
 		const memoKey = definitionTagsMemoKey({
 			headers,
 			salt: base.salt,
 			userName: context.userName,
+			capabilityFingerprint,
 			clientName: context.clientName,
 			protocolVersion: context.protocolVersion,
 			disabledTools: process.env.DISABLE_TOOLS,
+			eventsEnabled: jobEventsEnabled(),
 		});
 		const policy: DefinitionTagsPolicy = memoKey === undefined ? base : { ...base, memoKey };
 		if (!hasKnownTags(requestBody)) return { policy, checkedCall: false };
@@ -839,6 +1095,12 @@ export class StatelessHttpTransport extends BaseTransport {
 		const requestId = randomUUID();
 		const headers = req.headers as Record<string, string>;
 		extractQueryParamsToHeaders(req, headers);
+		try {
+			validatePtcMix(headers);
+		} catch (error) {
+			res.status(400).json(JsonRpcErrors.invalidRequest(extractJsonRpcId(req.body), (error as Error).message));
+			return;
+		}
 
 		const requestBody = req.body as JsonRpcRequestBody | undefined;
 		const trackingName = this.extractMethodForTracking(requestBody);
@@ -862,6 +1124,7 @@ export class StatelessHttpTransport extends BaseTransport {
 
 		const authResult = await this.validateAuthAndTrackMetrics(headers);
 		if (!authResult.shouldContinue) {
+			const statusCode = authResult.statusCode || 401;
 			trackServerDiscoverOutcome('authRejected');
 			this.recordSkillEvent(requestBody, startTime, false, {
 				requestId,
@@ -870,9 +1133,53 @@ export class StatelessHttpTransport extends BaseTransport {
 				isAuthenticated: false,
 				clientInfo,
 			});
-			const statusCode = authResult.statusCode || 401;
+			this.recordMcpEvent(
+				requestBody,
+				startTime,
+				statusCode,
+				{
+					requestId,
+					protocolEra: 'modern',
+					protocolVersion,
+					isAuthenticated: false,
+					clientInfo,
+				},
+				undefined,
+				statusCode === 503 ? 'error' : 'auth_rejected'
+			);
 			if (statusCode === 401) res.set('WWW-Authenticate', buildOAuthResourceHeader(req));
 			res.status(statusCode).send(statusCode === 503 ? 'Service Unavailable' : 'Unauthorized');
+			return;
+		}
+
+		const nameHeaderMismatch = jobEventsEnabled()
+			? eventsNameHeaderMismatch(requestBody, req.headers['mcp-name'], {
+					protocolVersion: req.headers['mcp-protocol-version'],
+					mcpMethod: req.headers['mcp-method'],
+				})
+			: null;
+		if (nameHeaderMismatch) {
+			this.trackMethodCall(trackingName, startTime, true, clientInfo, { era: 'modern', version: protocolVersion });
+			this.recordMcpEvent(
+				requestBody,
+				startTime,
+				400,
+				{
+					requestId,
+					protocolEra: 'modern',
+					protocolVersion,
+					isAuthenticated: authResult.userIdentified,
+					clientInfo,
+				},
+				undefined,
+				'header_mismatch',
+				HEADER_MISMATCH
+			);
+			res.status(400).json({
+				jsonrpc: '2.0',
+				id: (requestBody as { id?: string | number } | undefined)?.id ?? null,
+				error: { code: HEADER_MISMATCH, message: 'HeaderMismatch', data: { reason: nameHeaderMismatch } },
+			});
 			return;
 		}
 
@@ -880,7 +1187,7 @@ export class StatelessHttpTransport extends BaseTransport {
 		if (clientInfo) {
 			// Modern HTTP is request-scoped. Mark the identity connected only
 			// while this exchange is active instead of manufacturing a session.
-			this.associateSessionWithClient(clientInfo);
+			this.enterModernClient(clientInfo);
 			this.updateClientActivity(clientInfo);
 			this.trackClientIpAddress(ipAddress, clientInfo);
 			this.trackClientAuth(headers['authorization']?.replace(/^Bearer\s+/i, ''), clientInfo);
@@ -902,6 +1209,7 @@ export class StatelessHttpTransport extends BaseTransport {
 			stale: staleTags,
 		} = this.resolveDefinitionTags(headers, requestBody, {
 			userName: authResult.authenticatedUser?.name,
+			capabilities: authResult.capabilities,
 			clientName: clientInfo?.name,
 			protocolVersion,
 		});
@@ -910,14 +1218,14 @@ export class StatelessHttpTransport extends BaseTransport {
 			res
 				.status(200)
 				.json(JsonRpcErrors.definitionTagMismatch(staleTags, TAG_MISMATCH_MESSAGE, extractJsonRpcId(req.body)));
-			this.metrics.disconnectClient(clientInfo);
+			this.exitModernClient(clientInfo);
 			return;
 		}
 		const disabledTool = checkedCall ? undefined : disabledToolCallName(requestBody);
 		if (disabledTool) {
 			this.trackMethodCall(trackingName, startTime, true, clientInfo, { era: 'modern', version: protocolVersion });
 			res.status(200).json(JsonRpcErrors.invalidParams(disabledToolMessage(disabledTool), extractJsonRpcId(req.body)));
-			this.metrics.disconnectClient(clientInfo);
+			this.exitModernClient(clientInfo);
 			return;
 		}
 
@@ -936,15 +1244,22 @@ export class StatelessHttpTransport extends BaseTransport {
 			});
 		}
 
-		const useFullServer = isServerDiscover || this.shouldHandle(requestBody, clientInfo?.name, headers['user-agent']);
+		const eventsEligible =
+			jobEventsEnabled() &&
+			Boolean(extractAuthBouquetAndMix(headers).hfToken) &&
+			supportsEventsProtocol(protocolVersion, 'modern');
+		const useFullServer =
+			isServerDiscover || this.shouldHandle(requestBody, clientInfo?.name, headers['user-agent'], eventsEligible);
 		// Eligible discovery is tagged, so it must select exactly
 		// what tools/list selects (cheap by eligibility). Ineligible discovery keeps
 		// the fallback selection and skips Gradio, as before.
 		const discoveryOnly = isServerDiscover && definitionTags === undefined;
 		const userSettings = isServerDiscover || checkedCall ? undefined : getDirectToolCallSettings(requestBody, headers);
-		const skipGradio = isServerDiscover
-			? discoveryOnly
-			: !checkedCall && (userSettings !== undefined || this.skipGradioSetup(requestBody));
+		const skipGradio =
+			isPtcProfile(headers) ||
+			(isServerDiscover
+				? discoveryOnly
+				: !checkedCall && (userSettings !== undefined || this.skipGradioSetup(requestBody)));
 		const factoryHeaders = userSettings !== undefined ? withoutDiscoverySelectionHeaders(headers) : headers;
 		const responseCapture = new MetricsResponseCapture();
 		const requestData: ModernRequestData = {
@@ -955,6 +1270,7 @@ export class StatelessHttpTransport extends BaseTransport {
 			requestId,
 			isAuthenticated: authResult.userIdentified,
 			authenticatedUser: authResult.authenticatedUser,
+			capabilities: authResult.capabilities,
 			useFullServer,
 			skipGradio,
 			discoveryOnly,
@@ -1005,6 +1321,31 @@ export class StatelessHttpTransport extends BaseTransport {
 				},
 				responseSummary.responseItemCount
 			);
+			this.recordMcpEvent(
+				requestBody,
+				startTime,
+				res.statusCode,
+				{
+					requestId,
+					protocolEra: 'modern',
+					protocolVersion,
+					userHash,
+					isAuthenticated: authResult.userIdentified,
+					clientInfo,
+				},
+				responseSummary
+			);
+			if (
+				isServerDiscover &&
+				res.statusCode < 400 &&
+				responseSummary.isError === false &&
+				responseSummary.advertisesEvents
+			) {
+				eventsLiveMetrics.recordAdvertised({
+					clientName: clientInfo?.name,
+					clientVersion: clientInfo?.version,
+				});
+			}
 			trackServerDiscoverOutcome(
 				classifyServerDiscoverOutcome({
 					httpStatus: res.statusCode,
@@ -1036,6 +1377,21 @@ export class StatelessHttpTransport extends BaseTransport {
 				isAuthenticated: authResult.userIdentified,
 				clientInfo,
 			});
+			this.recordMcpEvent(
+				requestBody,
+				startTime,
+				500,
+				{
+					requestId,
+					protocolEra: 'modern',
+					protocolVersion,
+					userHash,
+					isAuthenticated: authResult.userIdentified,
+					clientInfo,
+				},
+				undefined,
+				'error'
+			);
 			this.trackError(500, error instanceof Error ? error : new Error(String(error)));
 			logger.error({ error, method: trackingName, requestId }, 'Error handling modern MCP request');
 			if (!res.headersSent) {
@@ -1044,9 +1400,7 @@ export class StatelessHttpTransport extends BaseTransport {
 		} finally {
 			res.write = originalWrite;
 			res.end = originalEnd;
-			if (clientInfo) {
-				this.metrics.disconnectClient(clientInfo);
-			}
+			this.exitModernClient(clientInfo);
 		}
 	}
 
@@ -1059,6 +1413,12 @@ export class StatelessHttpTransport extends BaseTransport {
 		// Check HF token validity if present
 		const headers = req.headers as Record<string, string>;
 		extractQueryParamsToHeaders(req, headers);
+		try {
+			validatePtcMix(headers);
+		} catch (error) {
+			res.status(400).json(JsonRpcErrors.invalidRequest(extractJsonRpcId(req.body), (error as Error).message));
+			return;
+		}
 
 		// Extract IP address for tracking
 		const ipAddress = this.extractIpAddress(req.headers, req.ip);
@@ -1068,31 +1428,62 @@ export class StatelessHttpTransport extends BaseTransport {
 		const requestBody = req.body as JsonRpcRequestBody | undefined;
 
 		const trackingName = this.extractMethodForTracking(requestBody);
+		const rpcMethod = requestBody?.method;
 		const requestSessionId = headers['mcp-session-id'];
 		sessionId = typeof requestSessionId === 'string' ? requestSessionId : undefined;
-		const existingSession =
-			typeof requestSessionId === 'string' ? this.analyticsSessions.get(requestSessionId) : undefined;
 		const requestedProtocolVersion = requestBody?.params?.protocolVersion;
-		const protocolVersion =
+		const wireProtocolVersion =
 			(typeof requestedProtocolVersion === 'string' ? requestedProtocolVersion : undefined) ??
-			headers['mcp-protocol-version'] ??
-			existingSession?.protocolVersion ??
-			'unknown';
+			headers['mcp-protocol-version'];
+
+		const authResult = await this.validateAuthAndTrackMetrics(headers);
+		if (!authResult.shouldContinue) {
+			const rejectedProtocolVersion = wireProtocolVersion ?? 'unknown';
+			this.trackProtocolRequest('legacy', rejectedProtocolVersion);
+			this.recordSkillEvent(requestBody, startTime, false, {
+				clientSessionId: sessionId,
+				protocolEra: 'legacy',
+				protocolVersion: rejectedProtocolVersion,
+				isAuthenticated: false,
+				clientInfo: this.extractClientInfoFromRequest(requestBody),
+			});
+			const statusCode = authResult.statusCode || 401;
+			if (statusCode === 401) res.set('WWW-Authenticate', buildOAuthResourceHeader(req));
+			res.status(statusCode).send(statusCode === 503 ? 'Service Unavailable' : 'Unauthorized');
+			return;
+		}
+
+		let existingSession: SessionRecord | undefined;
+		const isUnsupportedMethod =
+			rpcMethod !== undefined &&
+			(UNSUPPORTED_SUBSCRIBE_METHODS.has(rpcMethod) || UNSUPPORTED_PROMPT_METHODS.has(rpcMethod));
+		if (this.analyticsMode && sessionId && rpcMethod !== 'initialize') {
+			try {
+				existingSession = isUnsupportedMethod
+					? await this.sessionStore.peek(sessionId)
+					: await this.sessionStore.touch(sessionId);
+			} catch (error) {
+				if (error instanceof IpcTimeoutError) {
+					this.handleSessionStoreTimeout(res, req.body);
+					return;
+				}
+				throw error;
+			}
+		}
+
+		const protocolVersion = wireProtocolVersion ?? existingSession?.protocolVersion ?? 'unknown';
 		const sentCapabilities = requestBody?.params?.capabilities;
-		const clientCapabilities =
+		const sanitizedSentCapabilities =
 			typeof sentCapabilities === 'object' && sentCapabilities !== null && !Array.isArray(sentCapabilities)
-				? (sentCapabilities as Record<string, unknown>)
-				: (existingSession?.clientCapabilities ?? {});
+				? sanitizeClientCapabilities(sentCapabilities as Record<string, unknown>)
+				: undefined;
+		const clientCapabilities = sanitizedSentCapabilities ?? existingSession?.clientCapabilities ?? {};
 		this.trackProtocolRequest('legacy', protocolVersion);
 
 		// Resource subscriptions are never supported (skills are static). Reject these
 		// cheaply before building any server — cursor-vscode floods `resources/subscribe`.
-		const rpcMethod = requestBody?.method;
 		if (rpcMethod && UNSUPPORTED_SUBSCRIBE_METHODS.has(rpcMethod)) {
-			const earlySessionId = headers['mcp-session-id'];
-			const earlyClientInfo =
-				this.extractClientInfoFromRequest(requestBody) ??
-				(typeof earlySessionId === 'string' ? this.analyticsSessions.get(earlySessionId)?.clientInfo : undefined);
+			const earlyClientInfo = this.extractClientInfoFromRequest(requestBody) ?? existingSession?.clientInfo;
 
 			this.trackSubscriptionAttempt(
 				rpcMethod as 'resources/subscribe' | 'resources/unsubscribe',
@@ -1103,21 +1494,6 @@ export class StatelessHttpTransport extends BaseTransport {
 			);
 			this.trackMethodCall(trackingName, startTime, true, earlyClientInfo, { era: 'legacy', version: protocolVersion });
 			res.status(200).json(JsonRpcErrors.methodNotFound(extractJsonRpcId(req.body), `${rpcMethod} is not supported`));
-			return;
-		}
-
-		const authResult = await this.validateAuthAndTrackMetrics(headers);
-		if (!authResult.shouldContinue) {
-			this.recordSkillEvent(requestBody, startTime, false, {
-				clientSessionId: typeof requestSessionId === 'string' ? requestSessionId : undefined,
-				protocolEra: 'legacy',
-				protocolVersion,
-				isAuthenticated: false,
-				clientInfo: existingSession?.clientInfo,
-			});
-			const statusCode = authResult.statusCode || 401;
-			if (statusCode === 401) res.set('WWW-Authenticate', buildOAuthResourceHeader(req));
-			res.status(statusCode).send(statusCode === 503 ? 'Service Unavailable' : 'Unauthorized');
 			return;
 		}
 		const protocolClientInfo = this.extractClientInfoFromRequest(requestBody) ?? existingSession?.clientInfo;
@@ -1134,10 +1510,7 @@ export class StatelessHttpTransport extends BaseTransport {
 		this.trackProtocolToolCall(trackingName, 'legacy', protocolVersion, protocolClientInfo);
 
 		if (rpcMethod && UNSUPPORTED_PROMPT_METHODS.has(rpcMethod)) {
-			const promptSessionId = headers['mcp-session-id'];
-			const clientInfo =
-				this.extractClientInfoFromRequest(requestBody) ??
-				(typeof promptSessionId === 'string' ? this.analyticsSessions.get(promptSessionId)?.clientInfo : undefined);
+			const clientInfo = this.extractClientInfoFromRequest(requestBody) ?? existingSession?.clientInfo;
 			this.trackMethodCall(trackingName, startTime, true, protocolClientInfo ?? clientInfo, {
 				era: 'legacy',
 				version: protocolVersion,
@@ -1152,15 +1525,13 @@ export class StatelessHttpTransport extends BaseTransport {
 			stale: staleTags,
 		} = this.resolveDefinitionTags(headers, requestBody, {
 			userName: authResult.authenticatedUser?.name,
+			capabilities: authResult.capabilities,
 			clientName: protocolClientInfo?.name,
 			protocolVersion,
 		});
 		const disabledTool = checkedCall ? undefined : disabledToolCallName(requestBody);
 		if (staleTags || disabledTool) {
-			const rejectedSessionId = headers['mcp-session-id'];
-			const clientInfo =
-				this.extractClientInfoFromRequest(requestBody) ??
-				(typeof rejectedSessionId === 'string' ? this.analyticsSessions.get(rejectedSessionId)?.clientInfo : undefined);
+			const clientInfo = this.extractClientInfoFromRequest(requestBody) ?? existingSession?.clientInfo;
 			this.trackMethodCall(trackingName, startTime, true, protocolClientInfo ?? clientInfo, {
 				era: 'legacy',
 				version: protocolVersion,
@@ -1183,22 +1554,38 @@ export class StatelessHttpTransport extends BaseTransport {
 			sessionId = headers['mcp-session-id'];
 			// Handle session creation/resumption
 			if (requestBody?.method === 'initialize') {
-				// Create new session
+				// Create new session (including clientInfo so registry owns client gauge association)
 				sessionId = randomUUID();
-				this.createAnalyticsSession(
-					sessionId,
-					authResult.userIdentified,
-					ipAddress,
-					protocolVersion,
-					clientCapabilities,
-					userHash
-				);
+				const initClientInfo = this.extractClientInfoFromRequest(requestBody);
+				try {
+					existingSession = await this.sessionStore.create({
+						id: sessionId,
+						isAuthenticated: authResult.userIdentified,
+						ipAddress,
+						protocolEra: 'legacy',
+						protocolVersion,
+						clientCapabilities,
+						clientInfo: initClientInfo,
+						userHash,
+					});
+				} catch (error) {
+					if (error instanceof IpcTimeoutError) {
+						this.handleSessionStoreTimeout(res, req.body);
+						return;
+					}
+					throw error;
+				}
 
 				// Add session ID to response headers
 				res.setHeader('Mcp-Session-Id', sessionId);
 
 				// Log initialize event
-				const initClientInfo = this.extractClientInfoFromRequest(requestBody);
+				const loggedInitParams =
+					requestBody.params &&
+					sanitizedSentCapabilities !== undefined &&
+					sanitizedSentCapabilities !== sentCapabilities
+						? { ...requestBody.params, capabilities: sanitizedSentCapabilities }
+						: requestBody.params || '{}';
 				logSystemEvent('initialize', sessionId, {
 					clientSessionId: sessionId,
 					protocolEra: 'legacy',
@@ -1207,23 +1594,40 @@ export class StatelessHttpTransport extends BaseTransport {
 					isAuthenticated: authResult.userIdentified,
 					clientName: initClientInfo?.name,
 					clientVersion: initClientInfo?.version,
-					requestJson: requestBody.params || '{}',
-					capabilities: requestBody?.params?.capabilities,
+					requestJson: loggedInitParams,
+					capabilities: sanitizedSentCapabilities ?? requestBody?.params?.capabilities,
 					ipAddress,
 				});
 			} else if (sessionId) {
-				// Try to resume existing session
-				if (this.analyticsSessions.has(sessionId)) {
-					this.updateAnalyticsSessionActivity(sessionId);
-				} else {
+				if (!existingSession) {
 					// Session not found - track failed resumption and return 404
 					this.metrics.trackSessionResumeFailed();
 					this.trackError(404);
 
 					// Log details if temp logging is active
-					if (this.tempLogCounter > 0) {
-						const logNumber = this.tempLogOriginalCount - this.tempLogCounter + 1;
-
+					let tempLogSlot: { logNumber: number; total: number; activeSessionCount: number } | null = null;
+					if (this.tempLogMax > 0) {
+						if (isClusterWorker) {
+							try {
+								tempLogSlot = await remoteClaimTempLogSlot();
+							} catch {
+								tempLogSlot = null;
+							}
+						} else if (this.tempLogCounter > 0) {
+							const logNumber = this.tempLogOriginalCount - this.tempLogCounter + 1;
+							const total = this.tempLogOriginalCount;
+							this.tempLogCounter--;
+							if (this.tempLogCounter === 0) {
+								logger.info('Temporary logging completed - auto-disabled');
+							}
+							tempLogSlot = {
+								logNumber,
+								total,
+								activeSessionCount: this.sessionStore.getLocalCount(),
+							};
+						}
+					}
+					if (tempLogSlot) {
 						// Redact HF token if present - show only last 5 chars
 						let hfTokenInfo: string | undefined;
 						const hfToken = headers['authorization'] || headers['hf-token'] || headers['x-hf-token'];
@@ -1236,27 +1640,25 @@ export class StatelessHttpTransport extends BaseTransport {
 							}
 						}
 
-						console.log(`[TEMPLOG ${logNumber}/${this.tempLogOriginalCount}] Session Resume Failed:`, {
-							sessionId: sessionId,
-							timestamp: new Date().toISOString(),
-							headers: {
-								userAgent: headers['user-agent'],
-								clientSessionId: headers['mcp-session-id'],
-								xForwardedFor: headers['x-forwarded-for'],
-								origin: headers['origin'],
-								referer: headers['referer'],
-								hfToken: hfTokenInfo || '[NOT PRESENT]',
-							},
-							method: requestBody?.method,
-							clientInfo: requestBody?.params?.clientInfo,
-							sessionExisted: false,
-							activeSessionCount: this.analyticsSessions.size,
-						});
-						this.tempLogCounter--;
-
-						if (this.tempLogCounter === 0) {
-							logger.info('Temporary logging completed - auto-disabled');
-						}
+						console.log(
+							`[TEMPLOG ${String(tempLogSlot.logNumber)}/${String(tempLogSlot.total)}] Session Resume Failed:`,
+							{
+								sessionId: sessionId,
+								timestamp: new Date().toISOString(),
+								headers: {
+									userAgent: headers['user-agent'],
+									clientSessionId: headers['mcp-session-id'],
+									xForwardedFor: headers['x-forwarded-for'],
+									origin: headers['origin'],
+									referer: headers['referer'],
+									hfToken: hfTokenInfo || '[NOT PRESENT]',
+								},
+								method: requestBody?.method,
+								clientInfo: requestBody?.params?.clientInfo,
+								sessionExisted: false,
+								activeSessionCount: tempLogSlot.activeSessionCount,
+							}
+						);
 					}
 
 					logger.debug({ sessionId }, 'Analytics session not found for resumption');
@@ -1292,7 +1694,7 @@ export class StatelessHttpTransport extends BaseTransport {
 
 		if (isJSONRPCNotification(req.body)) {
 			// For notifications, try to get client info from analytics session
-			const analyticsSession = sessionId ? this.analyticsSessions.get(sessionId) : undefined;
+			const analyticsSession = existingSession;
 			const clientInfo = analyticsSession?.clientInfo;
 			this.trackMethodCall(trackingName, startTime, false, clientInfo, { era: 'legacy', version: protocolVersion });
 			this.recordSkillEvent(requestBody, startTime, false, {
@@ -1311,7 +1713,10 @@ export class StatelessHttpTransport extends BaseTransport {
 			// Track client info for initialize requests
 			const extractedClientInfo = this.extractClientInfoFromRequest(requestBody);
 			if (extractedClientInfo) {
-				this.associateSessionWithClient(extractedClientInfo);
+				// In analytics mode, sessionStore.create() already associated the client gauge synchronously.
+				if (!this.analyticsMode) {
+					this.associateSessionWithClient(extractedClientInfo);
+				}
 				this.updateClientActivity(extractedClientInfo);
 
 				// Track IP address for this client
@@ -1320,11 +1725,6 @@ export class StatelessHttpTransport extends BaseTransport {
 				// Track auth status for this client
 				const authToken = headers['authorization']?.replace(/^Bearer\s+/i, '');
 				this.trackClientAuth(authToken, extractedClientInfo);
-
-				// Update analytics session with client info
-				if (this.analyticsMode && sessionId) {
-					this.updateAnalyticsSessionClientInfo(sessionId, extractedClientInfo);
-				}
 
 				logger.debug(
 					{
@@ -1337,7 +1737,7 @@ export class StatelessHttpTransport extends BaseTransport {
 
 			// Get session metadata for query logging
 			const isAuthenticated = authResult.userIdentified;
-			const analyticsSession = sessionId ? this.analyticsSessions.get(sessionId) : undefined;
+			const analyticsSession = existingSession;
 
 			// For initialize requests, get client info directly from the request
 			let clientInfo = analyticsSession?.clientInfo;
@@ -1368,7 +1768,9 @@ export class StatelessHttpTransport extends BaseTransport {
 				// Create new server instance using factory with request headers and bouquet
 				// Checked calls must use the same complete registry as tools/list.
 				// Keep the existing Gradio shortcut only for unchecked requests.
-				const skipGradio = !checkedCall && (directToolSettings !== undefined || this.skipGradioSetup(requestBody));
+				const skipGradio =
+					isPtcProfile(headers) ||
+					(!checkedCall && (directToolSettings !== undefined || this.skipGradioSetup(requestBody)));
 
 				// Pass session info to server factory for query logging
 				const sessionInfoForLogging = {
@@ -1380,6 +1782,7 @@ export class StatelessHttpTransport extends BaseTransport {
 					isAuthenticated: analyticsSession?.isAuthenticated ?? isAuthenticated,
 					clientInfo,
 					authenticatedUser: authResult.authenticatedUser,
+					capabilities: authResult.capabilities,
 					definitionTags,
 				};
 				const result = await this.serverFactory(factoryHeaders, directToolSettings, skipGradio, sessionInfoForLogging);
@@ -1462,6 +1865,20 @@ export class StatelessHttpTransport extends BaseTransport {
 				},
 				responseSummary.responseItemCount
 			);
+			this.recordMcpEvent(
+				requestBody,
+				startTime,
+				res.statusCode,
+				{
+					clientSessionId: sessionId,
+					protocolEra: 'legacy',
+					protocolVersion,
+					userHash,
+					isAuthenticated: analyticsSession?.isAuthenticated ?? isAuthenticated,
+					clientInfo: protocolClientInfo ?? clientInfo,
+				},
+				responseSummary
+			);
 
 			logger.debug(
 				{
@@ -1491,7 +1908,7 @@ export class StatelessHttpTransport extends BaseTransport {
 			);
 
 			// Track failed method call - try to get client info from analytics session
-			const analyticsSession = sessionId ? this.analyticsSessions.get(sessionId) : undefined;
+			const analyticsSession = existingSession;
 			const clientInfo = analyticsSession?.clientInfo;
 			this.trackMethodCall(trackingName, startTime, true, protocolClientInfo ?? clientInfo, {
 				era: 'legacy',
@@ -1505,6 +1922,21 @@ export class StatelessHttpTransport extends BaseTransport {
 				isAuthenticated: analyticsSession?.isAuthenticated ?? authResult.userIdentified,
 				clientInfo: clientInfo ?? protocolClientInfo,
 			});
+			this.recordMcpEvent(
+				requestBody,
+				startTime,
+				500,
+				{
+					clientSessionId: sessionId,
+					protocolEra: 'legacy',
+					protocolVersion,
+					userHash,
+					isAuthenticated: analyticsSession?.isAuthenticated ?? authResult.userIdentified,
+					clientInfo: clientInfo ?? protocolClientInfo,
+				},
+				undefined,
+				'error'
+			);
 
 			this.trackError(500, error instanceof Error ? error : new Error(String(error)));
 
@@ -1546,27 +1978,31 @@ export class StatelessHttpTransport extends BaseTransport {
 			return;
 		}
 
-		if (this.analyticsSessions.has(sessionId)) {
-			// Get session info before deletion for logging
-			const analyticsSession = this.analyticsSessions.get(sessionId);
+		let deletedSession: SessionRecord | undefined;
+		try {
+			deletedSession = await this.sessionStore.delete(sessionId);
+		} catch (error) {
+			if (error instanceof IpcTimeoutError) {
+				this.handleSessionStoreTimeout(res, null);
+				return;
+			}
+			throw error;
+		}
 
-			this.analyticsSessions.delete(sessionId);
-			this.metrics.trackSessionDeleted();
-			this.metrics.updateActiveConnections(this.analyticsSessions.size);
-			this.metrics.disconnectClient(analyticsSession?.clientInfo);
+		if (deletedSession) {
 			logger.info({ sessionId }, 'Analytics session deleted via DELETE request');
 
 			// Log session delete event
 			logSystemEvent('session_delete', sessionId, {
 				clientSessionId: sessionId,
-				protocolEra: analyticsSession?.protocolEra,
-				protocolVersion: analyticsSession?.protocolVersion,
-				userHash: analyticsSession?.userHash,
-				isAuthenticated: analyticsSession?.isAuthenticated,
-				clientName: analyticsSession?.clientInfo?.name,
-				clientVersion: analyticsSession?.clientInfo?.version,
+				protocolEra: deletedSession.protocolEra,
+				protocolVersion: deletedSession.protocolVersion,
+				userHash: deletedSession.userHash,
+				isAuthenticated: deletedSession.isAuthenticated,
+				clientName: deletedSession.clientInfo?.name,
+				clientVersion: deletedSession.clientInfo?.version,
 				requestJson: { method: 'session_delete', sessionId },
-				ipAddress: analyticsSession?.ipAddress,
+				ipAddress: deletedSession.ipAddress,
 			});
 
 			res.status(200).json({ jsonrpc: '2.0', result: { deleted: true } });
@@ -1575,6 +2011,20 @@ export class StatelessHttpTransport extends BaseTransport {
 			logger.debug({ sessionId }, 'Analytics session not found for deletion');
 			res.status(404).json(JsonRpcErrors.sessionNotFound(sessionId, null));
 		}
+	}
+
+	private handleSessionStoreTimeout(res: Response, requestBody: unknown): void {
+		this.metrics.trackSessionRpcFailure();
+		this.trackError(503);
+		res.setHeader('Retry-After', '1');
+		res.status(503).json({
+			jsonrpc: '2.0',
+			error: {
+				code: -32603,
+				message: 'Session registry temporarily unavailable',
+			},
+			id: extractJsonRpcId(requestBody),
+		});
 	}
 
 	/**
@@ -1586,66 +2036,38 @@ export class StatelessHttpTransport extends BaseTransport {
 		});
 		this.modernHandler = undefined;
 		this.modernNodeHandler = undefined;
-		for (const session of this.analyticsSessions.values()) {
-			this.metrics.disconnectClient(session.clientInfo);
-		}
-		this.analyticsSessions.clear();
-		this.metrics.updateActiveConnections(0);
+		await this.sessionStore.cleanup();
 		logger.info('HTTP JSON transport cleanup complete');
-		return Promise.resolve();
 	}
 
 	override getSessionCount(): number {
-		return this.analyticsSessions.size;
+		return this.sessionStore.getLocalCount();
 	}
 
-	override getSessions(): SessionMetadata[] {
-		return this.analyticsMode ? Array.from(this.analyticsSessions.values()) : [];
-	}
-
-	// Analytics mode methods
-	private createAnalyticsSession(
-		sessionId: string,
-		isAuthenticated: boolean,
-		ipAddress?: string,
-		protocolVersion?: string,
-		clientCapabilities?: Record<string, unknown>,
-		userHash?: string
-	): void {
-		const session: SessionMetadata = {
-			id: sessionId,
-			connectedAt: new Date(),
-			lastActivity: new Date(),
-			requestCount: 1,
-			isAuthenticated,
-			capabilities: {},
-			ipAddress,
-			protocolEra: 'legacy',
-			protocolVersion,
-			clientCapabilities,
-			userHash,
-		};
-
-		this.analyticsSessions.set(sessionId, session);
-		this.metrics.trackSessionCreated();
-		this.metrics.updateActiveConnections(this.analyticsSessions.size);
-
-		logger.debug({ sessionId, isAuthenticated }, 'Analytics session created');
-	}
-
-	private updateAnalyticsSessionActivity(sessionId: string): void {
-		const session = this.analyticsSessions.get(sessionId);
-		if (session) {
-			session.lastActivity = new Date();
-			session.requestCount++;
+	private enterModernClient(clientInfo: { name: string; version: string } | undefined): void {
+		if (!clientInfo) return;
+		if (isClusterWorker) {
+			forwardModernClientEnter(clusterWorkerId, clientInfo);
+		} else {
+			this.associateSessionWithClient(clientInfo);
 		}
 	}
 
-	private updateAnalyticsSessionClientInfo(sessionId: string, clientInfo: { name: string; version: string }): void {
-		const session = this.analyticsSessions.get(sessionId);
-		if (session) {
-			session.clientInfo = clientInfo;
+	private exitModernClient(clientInfo: { name: string; version: string } | undefined): void {
+		if (!clientInfo) return;
+		if (isClusterWorker) {
+			forwardModernClientExit(clusterWorkerId, clientInfo);
+		} else {
+			this.metrics.disconnectClient(clientInfo);
 		}
+	}
+
+	override getSessions(limit?: number): SessionMetadata[] {
+		return this.analyticsMode ? this.sessionStore.getLocalSessions(limit) : [];
+	}
+
+	override getSessionList(limit?: number): SessionListResult {
+		return this.analyticsMode ? this.sessionStore.getLocalSessionList(limit) : { total: 0, sessions: [] };
 	}
 
 	/**
